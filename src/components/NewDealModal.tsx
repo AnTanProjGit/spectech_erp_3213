@@ -1,3 +1,5 @@
+import { AttachmentPreview } from './AttachmentPreview';
+import { fastApiClient } from '../services/apiClient';
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   X,
@@ -109,6 +111,8 @@ export const NewDealModal: React.FC<NewDealModalProps> = ({
   const [manager, setManager] = useState(activeBranch?.fleetManagerName || 'Орлов П. С.');
   const [isClientDropdownOpen, setIsClientDropdownOpen] = useState(false);
   const [autoFilledFrom, setAutoFilledFrom] = useState<string | null>(null);
+  const [uploadingAttachments, setUploadingAttachments] = useState(false);
+  const [attachmentError, setAttachmentError] = useState('');
   const [attachments, setAttachments] = useState<ChatAttachment[]>([]);
   const [dealAttachments, setDealAttachments] = useState<ChatAttachment[]>([]);
   const [chatMessage, setChatMessage] = useState('');
@@ -320,30 +324,24 @@ export const NewDealModal: React.FC<NewDealModalProps> = ({
     preferredShiftRoster
   );
 
-  const handleDealFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    if (files.length === 0) return;
-
-    files.forEach((file, idx) => {
-      const isImage = file.type.startsWith('image/');
-      const category: ChatAttachment['category'] = isImage ? 'site_photo' : 'other';
-      const reader = new FileReader();
-      reader.onload = () => {
-        const nextAtt: ChatAttachment = {
-          id: `att-${Date.now()}-${idx}`,
-          name: file.name,
-          size: file.size,
-          mimeType: file.type || 'text/plain',
-          category,
-          previewUrl: typeof reader.result === 'string' ? reader.result : undefined
-        };
-        setAttachments(prev => [...prev, nextAtt]);
-        setDealAttachments(prev => [...prev, nextAtt]);
-        setSentToChatNotice(false);
-      };
-      reader.readAsDataURL(file);
-    });
+  const handleDealFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
     e.target.value = '';
+    if (!files.length || uploadingAttachments) return;
+    setUploadingAttachments(true);
+    setAttachmentError('');
+    try {
+      for (const file of files) {
+        const attachment = await fastApiClient.uploadFile(file, targetBranchId, file.type.startsWith('image/') ? 'site_photo' : 'other');
+        setAttachments(prev => [...prev, attachment]);
+        setDealAttachments(prev => [...prev, attachment]);
+        setSentToChatNotice(false);
+      }
+    } catch (error) {
+      setAttachmentError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setUploadingAttachments(false);
+    }
   };
 
   const formatFileSize = (bytes: number) => {
@@ -354,7 +352,7 @@ export const NewDealModal: React.FC<NewDealModalProps> = ({
 
   const handleSendToDealChat = () => {
     const trimmed = chatMessage.trim();
-    if (!trimmed && attachments.length === 0) return;
+    if (uploadingAttachments || (!trimmed && attachments.length === 0)) return;
 
     const resolvedBranchId = targetBranch?.id || branchId || 'branch-hq';
     const senderName = `${manager} (CRM Заявка)`;
@@ -428,6 +426,7 @@ export const NewDealModal: React.FC<NewDealModalProps> = ({
       });
     }
 
+    if (uploadingAttachments) return;
     const combinedAttachments = dealAttachments.length > 0 ? dealAttachments : attachments;
 
     const newDeal: CRMDeal = {
@@ -542,6 +541,7 @@ export const NewDealModal: React.FC<NewDealModalProps> = ({
               ) : (
                 <select
                   value={branchId}
+                  disabled={uploadingAttachments || dealAttachments.length > 0}
                   onChange={(e) => {
                     const nextId = e.target.value;
                     setBranchId(nextId);
@@ -994,12 +994,14 @@ export const NewDealModal: React.FC<NewDealModalProps> = ({
                   ref={dealFileInputRef}
                   type="file"
                   multiple
-                  accept="image/*,text/*,.txt,.pdf,.doc,.docx,.xls,.xlsx,.rtf,.csv,.md,.log"
+                  accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.xlsx,.txt"
+                  disabled={uploadingAttachments}
                   onChange={handleDealFileUpload}
                   className="hidden"
                 />
                 <button
                   type="button"
+                  disabled={uploadingAttachments}
                   onClick={() => dealFileInputRef.current?.click()}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-medium transition cursor-pointer"
                 >
@@ -1010,7 +1012,7 @@ export const NewDealModal: React.FC<NewDealModalProps> = ({
 
               <button
                 type="button"
-                disabled={!chatMessage.trim() && attachments.length === 0}
+                disabled={uploadingAttachments || (!chatMessage.trim() && attachments.length === 0)}
                 onClick={handleSendToDealChat}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:bg-slate-800 disabled:text-slate-500 text-slate-950 text-xs font-bold transition cursor-pointer disabled:cursor-not-allowed"
               >
@@ -1019,6 +1021,7 @@ export const NewDealModal: React.FC<NewDealModalProps> = ({
               </button>
             </div>
 
+            {attachmentError && <p role="alert" className="text-red-300">{attachmentError}</p>}
             {attachments.length > 0 && (
               <div className="space-y-1">
                 {attachments.map((att) => (
@@ -1027,15 +1030,8 @@ export const NewDealModal: React.FC<NewDealModalProps> = ({
                     className="flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-slate-900 border border-slate-800"
                   >
                     <div className="flex items-center gap-2 min-w-0">
-                      {att.previewUrl && att.mimeType.startsWith('image/') ? (
-                        <img
-                          src={att.previewUrl}
-                          alt={att.name}
-                          className="w-7 h-7 rounded object-cover border border-slate-700 shrink-0"
-                        />
-                      ) : (
-                        <FileText className="w-4 h-4 text-amber-400 shrink-0" />
-                      )}
+                      <AttachmentPreview attachment={att} className="w-7 h-7 rounded object-cover shrink-0" />
+                      {!att.mimeType.startsWith('image/') && <FileText className="w-4 h-4 text-amber-400 shrink-0" />}
                       <span className="text-xs text-slate-200 truncate">{att.name}</span>
                       <span className="text-[11px] font-mono text-slate-500 shrink-0">
                         {formatFileSize(att.size)}

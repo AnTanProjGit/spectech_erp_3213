@@ -47,7 +47,7 @@ interface BranchesViewProps {
   orders: RentalOrder[];
   onSelectBranchWorkspace: (branchId: string | 'all') => void;
   onOpenFleetManager?: (branchId: string) => void;
-  onSaveBranch: (branch: FleetBranch) => void;
+  onSaveBranch: (branch: FleetBranch) => Promise<FleetBranch | null>;
   onCreateBranch: (branch: FleetBranch) => void;
 }
 
@@ -73,6 +73,7 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
     initialSelected?.regularClients.join(', ') || ''
   );
   const [savedNotice, setSavedNotice] = useState(false);
+  const [saving, setSaving] = useState(false);
 
   const [overheadsSavedNotice, setOverheadsSavedNotice] = useState(false);
   const [expandedOverheadId, setExpandedOverheadId] = useState<string | null>(null);
@@ -136,12 +137,15 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
     };
   };
 
-  const handleSaveDraft = (e: React.FormEvent) => {
+  const handleSaveDraft = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!draft) return;
+    if (!draft || saving) return;
     const normalized = buildNormalizedBranch(draft, clientsInput);
-    onSaveBranch(normalized);
-    setDraft(normalized);
+    setSavedNotice(false);
+    setSaving(true);
+    const saved = await onSaveBranch(normalized).finally(() => setSaving(false));
+    if (!saved) return;
+    setDraft(current => current === draft ? saved : current);
     setSavedNotice(true);
     setTimeout(() => setSavedNotice(false), 3000);
   };
@@ -244,11 +248,14 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
     setNewOverheadAmount(0);
   };
 
-  const handleSaveFixedOverheadsOnly = () => {
-    if (!draft) return;
+  const handleSaveFixedOverheadsOnly = async () => {
+    if (!draft || saving) return;
     const normalized = buildNormalizedBranch(draft, clientsInput);
-    onSaveBranch(normalized);
-    setDraft(normalized);
+    setOverheadsSavedNotice(false);
+    setSaving(true);
+    const saved = await onSaveBranch(normalized).finally(() => setSaving(false));
+    if (!saved) return;
+    setDraft(current => current === draft ? saved : current);
     setOverheadsSavedNotice(true);
     setTimeout(() => setOverheadsSavedNotice(false), 2500);
   };
@@ -673,18 +680,27 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
               {savedNotice && (
                 <span className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[14px] font-medium">
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  Сохранено · префиксы обновлены
+                  Сохранено в PostgreSQL
                 </span>
               )}
               <button
                 type="submit"
+                disabled={saving}
                 className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[14px] transition cursor-pointer"
               >
                 <Save className="w-4 h-4" />
-                <span>Сохранить настройки участка</span>
+                <span>{saving ? 'Сохраняем…' : 'Сохранить настройки участка'}</span>
               </button>
             </div>
           </div>
+
+          {draft.documentFlowUpdatedAt && (
+            <p className="text-sm text-slate-400">
+              Настройки потоков сохранены <time dateTime={draft.documentFlowUpdatedAt}>
+                {new Date(draft.documentFlowUpdatedAt).toLocaleString('ru-RU')}
+              </time>
+            </p>
+          )}
 
           {/* General Branch Parameters */}
           <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
@@ -991,6 +1007,7 @@ export const BranchesView: React.FC<BranchesViewProps> = ({
               <button
                 type="button"
                 onClick={handleSaveFixedOverheadsOnly}
+                disabled={saving}
                 className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-[13px] transition cursor-pointer"
               >
                 <Save className="w-4 h-4" />

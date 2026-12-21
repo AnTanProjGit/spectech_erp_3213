@@ -1,11 +1,11 @@
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import enforce_branch_scope, get_current_user
+from app.core.security import enforce_branch_scope, get_current_user, has_company_branch_access
 from app.models.admin import User
 from app.models.audit import AnomalyAlert
 from app.models.branch import Branch
@@ -19,7 +19,7 @@ from app.schemas.base import CamelModel
 from app.services.analytics_service import serialize_equipment
 from app.services.branch_cascade import serialize_branch
 from app.services.closing_docs_service import serialize_closing_doc
-from app.services.crm_service import apply_deal_retention_48h, serialize_deal
+from app.services.crm_service import serialize_deal
 from app.services.serializers import (
     build_driver_profiles,
     load_admin_config,
@@ -47,18 +47,18 @@ async def get_workspace_bootstrap(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> WorkspaceBootstrapResponse:
-    # Enforce 48h retention on completed deals before serving snapshot
-    await apply_deal_retention_48h(db)
-
     branches = (await db.execute(select(Branch).order_by(Branch.is_headquarters.desc(), Branch.code))).scalars().all()
     requested_branch = branch_id or current_user.branch_id or "all"
     scoped_branch = enforce_branch_scope(current_user, requested_branch) or "all"
 
     active_branch_obj = next((b for b in branches if b.id == scoped_branch), None)
+    if scoped_branch != "all" and active_branch_obj is None:
+        raise HTTPException(404, "Участок не найден")
     isolate_contour_a = (
         scoped_branch != "all"
-        and active_branch_obj is not None
-        and (active_branch_obj.document_flow.isolate_crm_and_erp if active_branch_obj.document_flow else True)
+        and (not has_company_branch_access(current_user)
+             or not active_branch_obj.document_flow
+             or active_branch_obj.document_flow.isolate_crm_and_erp)
     )
 
     eq_stmt = select(Equipment)

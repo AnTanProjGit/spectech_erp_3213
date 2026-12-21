@@ -82,6 +82,7 @@ def serialize_branch(branch: Branch) -> FleetBranchResponse:
         base_address=branch.base_address,
         regular_clients=list(branch.regular_clients or []),
         document_flow=flow_dto,
+        document_flow_updated_at=df.updated_at if df else None,
         fixed_overheads=overheads_dto,
         fixed_overheads_total_rub=total_rub,
     )

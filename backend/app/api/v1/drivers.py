@@ -26,6 +26,7 @@ from app.schemas.drivers import (
     DriverProfileResponse,
     DriverProfileUpdate,
     DriverReplacementRecord,
+    DriverReplacementRequest,
     DriverTimesheetUpdateRequest,
 )
 from app.schemas.maintenance_subrent import (
@@ -234,13 +235,13 @@ async def update_driver(
 @router.put("/replacements/{equipment_id}", response_model=DriverReplacementRecord)
 async def set_equipment_replacement(
     equipment_id: str,
-    payload: DriverReplacementRecord,
+    payload: DriverReplacementRequest,
     current_user: User = Depends(
         require_roles(SystemRoleEnum.admin, SystemRoleEnum.top_manager, SystemRoleEnum.fleet_manager)
     ),
     db: AsyncSession = Depends(get_db),
 ) -> DriverReplacementRecord:
-    eq = (await db.execute(select(Equipment).where(Equipment.id == equipment_id))).scalar_one_or_none()
+    eq = await db.scalar(select(Equipment).where(Equipment.id == equipment_id).with_for_update())
     if not eq:
         raise HTTPException(status_code=404, detail="Единица техники не найдена")
     enforce_branch_scope(current_user, eq.branch_id)
@@ -258,12 +259,13 @@ async def set_equipment_replacement(
             DriverEquipmentBinding.is_temporary_replacement.is_(True),
         )
     )
+    role = "fleet_manager" if current_user.role == SystemRoleEnum.fleet_manager else "director_admin"
     binding = DriverEquipmentBinding(
         branch_id=eq.branch_id,
         driver_id=drv.id,
         equipment_id=equipment_id,
         is_temporary_replacement=True,
-        set_by_role=payload.set_by_role,
+        set_by_role=role,
         reason=payload.reason,
     )
     db.add(binding)
@@ -274,7 +276,7 @@ async def set_equipment_replacement(
         driver_id=drv.id,
         driver_name=drv.name,
         driver_phone=drv.phone,
-        set_by_role=payload.set_by_role,
+        set_by_role=role,
         reason=binding.reason,
         updated_at=binding.updated_at,
     )
@@ -337,9 +339,10 @@ async def clear_equipment_replacement(
     ),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    eq = (await db.execute(select(Equipment).where(Equipment.id == equipment_id))).scalar_one_or_none()
-    if eq:
-        enforce_branch_scope(current_user, eq.branch_id)
+    eq = await db.scalar(select(Equipment).where(Equipment.id == equipment_id).with_for_update())
+    if eq is None:
+        raise HTTPException(404, "Единица техники не найдена")
+    enforce_branch_scope(current_user, eq.branch_id)
     await db.execute(
         delete(DriverEquipmentBinding).where(
             DriverEquipmentBinding.equipment_id == equipment_id,

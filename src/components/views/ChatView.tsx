@@ -6,7 +6,6 @@ import {
   Image as ImageIcon,
   CheckCircle2,
   X,
-  Download,
   Upload,
   Phone,
   Bot,
@@ -33,6 +32,7 @@ import {
   RentalOrder,
   ShiftReport
 } from '../../types';
+import { AttachmentDownload, AttachmentPreview } from '../AttachmentPreview';
 import { fastApiClient } from '../../services/apiClient';
 
 export interface CustomerChatTarget {
@@ -75,7 +75,7 @@ interface ChatViewProps {
   closingDocs?: ClosingDocumentRecord[];
   llmConfig?: LlmAdminSettings;
   requestedChatTarget?: CustomerChatTarget | null;
-  onSendMessage: (msg: Omit<ChatMessage, 'id' | 'timestamp'>) => void;
+  onSendMessage: (msg: Omit<ChatMessage, 'id' | 'timestamp'>) => Promise<boolean>;
 }
 
 const ROLE_CONFIG: Record<
@@ -173,7 +173,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
   const [senderRole, setSenderRole] = useState<ChatMessage['senderRole']>('fleet_manager');
   const [messageText, setMessageText] = useState('');
   const [attachmentCategory, setAttachmentCategory] = useState<'requisites' | 'site_photo'>('requisites');
-  const [pendingAttachment, setPendingAttachment] = useState<ChatAttachment | null>(null);
+  const [pendingFile, setPendingFile] = useState<File | null>(null);
   const [activeContactTarget, setActiveContactTarget] = useState<CustomerChatTarget | null>(null);
 
   // LLM Chat Agent State
@@ -248,55 +248,54 @@ export const ChatView: React.FC<ChatViewProps> = ({
     return true;
   });
 
+  const [attachmentError, setAttachmentError] = useState('');
+  const [sending, setSending] = useState(false);
+  const messageBranchId = deals.find(deal => deal.id === selectedDealId)?.branchId || activeContactTarget?.branchId || defaultBranchId;
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    const isImage = file.type.startsWith('image/');
-    const detectedCategory: ChatAttachment['category'] = isImage ? 'site_photo' : attachmentCategory;
-
-    const reader = new FileReader();
-    reader.onload = () => {
-      setPendingAttachment({
-        id: `att-${Date.now()}`,
-        name: file.name,
-        size: file.size,
-        mimeType: file.type || 'application/octet-stream',
-        category: detectedCategory,
-        previewUrl: typeof reader.result === 'string' ? reader.result : undefined
-      });
-    };
-    reader.readAsDataURL(file);
+    setPendingFile(e.target.files?.[0] ?? null);
     e.target.value = '';
+    setAttachmentError('');
   };
 
-  const handleSend = (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!messageText.trim() && !pendingAttachment) return;
+  const handleSend = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (sending || (!messageText.trim() && !pendingFile)) return;
+    setSending(true);
+    setAttachmentError('');
+    try {
+      const pendingAttachment = pendingFile
+        ? await fastApiClient.uploadFile(pendingFile, messageBranchId, pendingFile.type.startsWith('image/') ? 'site_photo' : attachmentCategory)
+        : undefined;
+      const senderDisplayName =
+        senderRole === 'fleet_manager' && activeBranch
+          ? `${activeBranch.fleetManagerName} (Fleet Manager)`
+          : senderRole === 'client' && activeContactTarget
+            ? `${activeContactTarget.contactPerson} (${activeContactTarget.clientName})`
+            : ROLE_CONFIG[senderRole].defaultName;
 
-    const senderDisplayName =
-      senderRole === 'fleet_manager' && activeBranch
-        ? `${activeBranch.fleetManagerName} (Fleet Manager)`
-        : senderRole === 'client' && activeContactTarget
-          ? `${activeContactTarget.contactPerson} (${activeContactTarget.clientName})`
-          : ROLE_CONFIG[senderRole].defaultName;
+      const saved = await onSendMessage({
+        branchId: messageBranchId,
+        dealId: selectedDealId !== 'all' ? selectedDealId : undefined,
+        senderName: senderDisplayName,
+        senderRole,
+        text:
+          messageText.trim() ||
+          (pendingAttachment?.category === 'site_photo'
+            ? 'Отправлено фото строительного объекта.'
+            : 'Отправлен файл с реквизитами контрагента.'),
+        attachment: pendingAttachment || undefined
+      });
 
-    onSendMessage({
-      branchId: activeContactTarget?.branchId || defaultBranchId,
-      dealId: selectedDealId !== 'all' ? selectedDealId : undefined,
-      senderName: senderDisplayName,
-      senderRole,
-      text:
-        messageText.trim() ||
-        (pendingAttachment?.category === 'site_photo'
-          ? 'Отправлено фото строительного объекта.'
-          : 'Отправлен файл с реквизитами контрагента.'),
-      attachment: pendingAttachment || undefined
-    });
-
-    setMessageText('');
-    setPendingAttachment(null);
-    setTimeout(() => feedEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+      if (!saved) return;
+      setMessageText('');
+      setPendingFile(null);
+      setTimeout(() => feedEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
+    } catch (error) {
+      setAttachmentError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSending(false);
+    }
   };
 
   const buildCompactContextForAgent = () => {
@@ -715,13 +714,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                     {msg.attachment && (
                       <div className="p-2.5 rounded-lg bg-slate-900 border border-slate-800 flex flex-wrap items-center justify-between gap-2.5">
                         <div className="flex items-center gap-2.5 min-w-0">
-                          {msg.attachment.previewUrl && msg.attachment.mimeType.startsWith('image/') ? (
-                            <img
-                              src={msg.attachment.previewUrl}
-                              alt={msg.attachment.name}
-                              className="w-14 h-14 rounded-lg object-cover border border-slate-700 shrink-0"
-                            />
-                          ) : (
+                          <AttachmentPreview attachment={msg.attachment} className="w-14 h-14 rounded-lg object-cover shrink-0" />
+                          {!msg.attachment.mimeType.startsWith('image/') && (
                             <div className="w-10 h-10 rounded-lg bg-slate-800 border border-slate-700 flex items-center justify-center shrink-0">
                               {msg.attachment.category === 'site_photo' ? (
                                 <ImageIcon className="w-5 h-5 text-sky-400" />
@@ -751,16 +745,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
                           </div>
                         </div>
 
-                        {msg.attachment.previewUrl && (
-                          <a
-                            href={msg.attachment.previewUrl}
-                            download={msg.attachment.name}
-                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs transition shrink-0"
-                          >
-                            <Download className="w-3.5 h-3.5 text-emerald-400" />
-                            <span>Скачать</span>
-                          </a>
-                        )}
+                        <AttachmentDownload attachment={msg.attachment}
+                          className="rounded bg-slate-800 px-2.5 py-1 text-xs text-slate-200" />
                       </div>
                     )}
 
@@ -796,40 +782,34 @@ export const ChatView: React.FC<ChatViewProps> = ({
 
           {/* Composer + Upload Requisites / Site Photo */}
           <form onSubmit={handleSend} className="p-2.5 bg-slate-950 border-t border-slate-800 space-y-2">
+            {attachmentError && <p role="alert" className="text-sm text-red-300">{attachmentError}</p>}
             {/* Pending Attachment Preview */}
-            {pendingAttachment && (
+            {pendingFile && (
               <div className="p-2 rounded-lg bg-slate-900 border border-amber-500/40 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
-                  {pendingAttachment.previewUrl && pendingAttachment.mimeType.startsWith('image/') ? (
-                    <img
-                      src={pendingAttachment.previewUrl}
-                      alt={pendingAttachment.name}
-                      className="w-9 h-9 rounded object-cover border border-slate-700"
-                    />
-                  ) : (
-                    <FileText className="w-5 h-5 text-amber-400 shrink-0" />
-                  )}
+                  <FileText className="w-5 h-5 text-amber-400 shrink-0" />
                   <div className="min-w-0">
                     <span className="text-xs font-semibold text-white truncate block">
-                      {pendingAttachment.name}
+                      {pendingFile.name}
                     </span>
                     <span className="text-[11px] text-amber-300 font-mono">
-                      {pendingAttachment.category === 'site_photo' ? 'Фото объекта' : 'Реквизиты'} ·{' '}
-                      {formatFileSize(pendingAttachment.size)}
+                      {formatFileSize(pendingFile.size)}
                     </span>
                   </div>
                 </div>
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    onClick={() => handleSend()}
+                    disabled={sending}
+                    onClick={() => void handleSend()}
                     className="px-2.5 py-1 rounded bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer"
                   >
                     Отправить файл
                   </button>
                   <button
                     type="button"
-                    onClick={() => setPendingAttachment(null)}
+                    disabled={sending}
+                    onClick={() => setPendingFile(null)}
                     className="p-1 rounded text-slate-400 hover:text-white hover:bg-slate-800 cursor-pointer"
                   >
                     <X className="w-4 h-4" />
@@ -869,7 +849,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
               <input
                 ref={fileInputRef}
                 type="file"
-                accept="image/*,.pdf,.doc,.docx,.xls,.xlsx,.txt"
+                accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.xlsx,.txt"
+                disabled={sending}
                 onChange={handleFileChange}
                 className="hidden"
               />
@@ -889,13 +870,14 @@ export const ChatView: React.FC<ChatViewProps> = ({
                 type="text"
                 value={messageText}
                 onChange={(e) => setMessageText(e.target.value)}
+                readOnly={sending}
                 placeholder="Сообщение по объекту, реквизитам или смене..."
                 className="flex-1 min-w-[180px] bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-[14px] text-slate-100 placeholder-slate-500 focus:outline-none focus:border-amber-500"
               />
 
               <button
                 type="submit"
-                disabled={!messageText.trim() && !pendingAttachment}
+                disabled={sending || (!messageText.trim() && !pendingFile)}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed shrink-0"
               >
                 <Send className="w-3.5 h-3.5" />

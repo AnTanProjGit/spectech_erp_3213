@@ -1,6 +1,4 @@
 import hmac
-import os
-from datetime import timedelta
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -13,6 +11,7 @@ from app.core.database import get_db
 from app.core.security import (
     create_token,
     decode_token,
+    get_active_token_user,
     get_current_user,
     hash_password,
     require_roles,
@@ -66,23 +65,30 @@ class AuthTokensResponse(CamelModel):
     user: UserBrief
 
 
+class RefreshTokensResponse(CamelModel):
+    access_token: str
+    refresh_token: str
+
+
 PLACEHOLDER_PASSWORD_HASH = "$2b$12$e80yq9k4k4GqVnN5L7uNqeO6W9Jb8F9l.Nn7S1x1Z6e9w8f0d7e6u"
 
 
 @router.post("/login", response_model=AuthTokensResponse)
 async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> AuthTokensResponse:
+    settings = get_settings()
     user = (await db.execute(select(User).where(User.email == payload.username.strip()))).scalar_one_or_none()
     if user and user.is_active and user.hashed_password == PLACEHOLDER_PASSWORD_HASH:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Пароль ещё не задан (в БД стоит заглушка из миграции). Откройте «Первичная установка пароля» ниже и задайте пароль через BOOTSTRAP_SETUP_TOKEN из backend/.env.",
-        )
+        if settings.app_env != "production":
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Пароль ещё не задан (в БД стоит заглушка из миграции). Откройте «Первичная установка пароля» ниже и задайте пароль через BOOTSTRAP_SETUP_TOKEN из backend/.env.",
+            )
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Неверный логин или пароль")
     if not user or not user.is_active or not verify_password(payload.password, user.hashed_password):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Неверный логин или пароль",
         )
-    settings = get_settings()
     role_val = user.role.value
     access_token = create_token(str(user.id), role_val, user.branch_id, "access")
     refresh_token = create_token(str(user.id), role_val, user.branch_id, "refresh")
@@ -100,18 +106,16 @@ async def login(payload: LoginRequest, db: AsyncSession = Depends(get_db)) -> Au
     )
 
 
-@router.post("/refresh")
-async def refresh_tokens(payload: RefreshRequest, db: AsyncSession = Depends(get_db)) -> dict:
+@router.post("/refresh", response_model=RefreshTokensResponse)
+async def refresh_tokens(payload: RefreshRequest, db: AsyncSession = Depends(get_db)) -> RefreshTokensResponse:
     decoded = decode_token(payload.refresh_token)
     if decoded.get("type") != "refresh":
         raise HTTPException(status_code=401, detail="Ожидается refresh-токен")
-    sub = str(decoded.get("sub") or "")
-    role = str(decoded.get("role") or "fleet_manager")
-    branch_id = decoded.get("branch_id")
-    return {
-        "accessToken": create_token(sub, role, branch_id, "access"),
-        "refreshToken": create_token(sub, role, branch_id, "refresh", timedelta(days=7)),
-    }
+    user = await get_active_token_user(db, decoded)
+    return RefreshTokensResponse(
+        access_token=create_token(str(user.id), user.role.value, user.branch_id, "access"),
+        refresh_token=create_token(str(user.id), user.role.value, user.branch_id, "refresh"),
+    )
 
 
 @router.get("/me")
@@ -175,8 +179,11 @@ async def register_user(
 
 @router.get("/bootstrap-status")
 async def get_bootstrap_status(db: AsyncSession = Depends(get_db)) -> dict:
-    expected_token = (get_settings().bootstrap_setup_token or os.getenv("BOOTSTRAP_SETUP_TOKEN") or "").strip()
-    users_count = (await db.execute(select(func.count(User.id)))).scalar_one() or 0
+    settings = get_settings()
+    if settings.app_env == "production":
+        return {"bootstrapEnabled": False, "usersCount": 0}
+    expected_token = settings.bootstrap_setup_token.strip()
+    users_count = await db.scalar(select(func.count(User.id))) or 0
     return {
         "bootstrapEnabled": bool(expected_token),
         "usersCount": int(users_count),
@@ -188,15 +195,20 @@ async def bootstrap_initial_password(
     payload: BootstrapPasswordRequest, db: AsyncSession = Depends(get_db)
 ) -> dict:
     """Allows initial local deployment password setup only when BOOTSTRAP_SETUP_TOKEN env var is set."""
-    expected_token = (get_settings().bootstrap_setup_token or os.getenv("BOOTSTRAP_SETUP_TOKEN") or "").strip()
-    if not expected_token or not hmac.compare_digest(payload.setup_token, expected_token):
+    settings = get_settings()
+    expected_token = settings.bootstrap_setup_token.strip()
+    if settings.app_env == "production" or not expected_token or not hmac.compare_digest(
+        payload.setup_token.encode("utf-8"), expected_token.encode("utf-8"),
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Недействительный токен первичной настройки",
         )
-    user = (await db.execute(select(User).where(User.email == str(payload.email)))).scalar_one_or_none()
+    user = await db.scalar(select(User).where(User.email == str(payload.email)).with_for_update())
     if not user:
         raise HTTPException(status_code=404, detail="Пользователь не найден")
+    if user.hashed_password != PLACEHOLDER_PASSWORD_HASH:
+        raise HTTPException(409, "Первичный пароль уже установлен")
     user.hashed_password = hash_password(payload.new_password)
     await db.commit()
     return {"success": True, "email": user.email}

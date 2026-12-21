@@ -26,6 +26,7 @@ PROJECT_ROOT = BACKEND_ROOT.parent
 SCHEMA_FILE = PROJECT_ROOT / "db" / "schema.sql"
 MIGRATION_FILE = PROJECT_ROOT / "db" / "data_migration.sql"
 OCR_STORAGE_FILE = PROJECT_ROOT / "db" / "ocr_storage.sql"
+ATTACHMENT_STORAGE_FILE = PROJECT_ROOT / "db" / "attachment_storage.sql"
 PLACEHOLDER_HASH = "$2b$12$e80yq9k4k4GqVnN5L7uNqeO6W9Jb8F9l.Nn7S1x1Z6e9w8f0d7e6u"
 
 sys.path.insert(0, str(BACKEND_ROOT))
@@ -105,6 +106,7 @@ def ensure_schema_and_data(cfg: dict[str, object]) -> bool:
             row = cur.fetchone()
             if row and row[0] is not None:
                 cur.execute(OCR_STORAGE_FILE.read_text(encoding="utf-8"))
+                cur.execute(ATTACHMENT_STORAGE_FILE.read_text(encoding="utf-8"))
                 return False
 
             print(f"[DB] Применяю схему: {SCHEMA_FILE.name} ...")
@@ -112,6 +114,7 @@ def ensure_schema_and_data(cfg: dict[str, object]) -> bool:
             print(f"[DB] Применяю миграцию данных: {MIGRATION_FILE.name} ...")
             cur.execute(MIGRATION_FILE.read_text(encoding="utf-8"))
             cur.execute(OCR_STORAGE_FILE.read_text(encoding="utf-8"))
+            cur.execute(ATTACHMENT_STORAGE_FILE.read_text(encoding="utf-8"))
             print("[DB] Схема (12 схем, 56 таблиц) и данные успешно загружены.")
             return True
 

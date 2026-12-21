@@ -4,15 +4,16 @@ import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import List, Literal, Optional
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile, status
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import enforce_branch_scope, get_current_user
-from app.models.admin import SystemAdminConfigModel, User
+from app.models.admin import RoleAccessPolicy, SystemAdminConfigModel, User
+from app.models.branch import Branch
 from app.models.crm import CRMDeal, ClientCommunication, DealConfirmation, MaxCustomerBotConfig
 from app.models.enums import (
     AccountingSubjectEnum,
@@ -36,6 +37,7 @@ from app.schemas.base import CamelModel
 from app.schemas.crm_erp import ChatMessageCreate, ChatMessageResponse
 from app.services.ai_service import run_chat_agent_search
 from app.services.analytics_service import serialize_equipment
+from app.services.attachments import MAX_UPLOAD_BYTES, MIME_TYPES, matches_type, resolve_attachment
 from app.services.closing_docs_service import serialize_closing_doc
 from app.services.crm_service import serialize_deal
 from app.services.serializers import (
@@ -49,8 +51,6 @@ from app.services.timesheets_service import serialize_shift
 
 router = APIRouter(tags=["Operational Chat, Files & MAX Bot"])
 
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-ALLOWED_UPLOAD_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".pdf", ".docx", ".xlsx", ".txt"}
 
 
 class ConfirmWorkRequest(CamelModel):
@@ -110,6 +110,7 @@ async def post_chat_message(
     db: AsyncSession = Depends(get_db),
 ) -> ChatMessageResponse:
     enforce_branch_scope(current_user, payload.branch_id)
+    attachment = await resolve_attachment(db, payload.attachment.id, payload.branch_id) if payload.attachment else None
     msg = ClientCommunication(
         id=f"msg-{uuid.uuid4().hex[:10]}",
         branch_id=payload.branch_id,
@@ -117,7 +118,7 @@ async def post_chat_message(
         sender_name=payload.sender_name,
         sender_role=payload.sender_role,
         message_text=payload.text,
-        attachment=payload.attachment.model_dump(by_alias=True) if payload.attachment else None,
+        attachment=attachment.model_dump(by_alias=True) if attachment else None,
         confirmation=payload.confirmation.model_dump(by_alias=True) if payload.confirmation else None,
     )
     db.add(msg)
@@ -126,38 +127,82 @@ async def post_chat_message(
     return serialize_chat_message(msg)
 
 
-@router.post("/files/upload", response_model=FileUploadResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/files/upload", response_model=FileUploadResponse, status_code=status.HTTP_201_CREATED, responses={
+    401: {"description": "Требуется авторизация"},
+    403: {"description": "Загрузка в участок запрещена"},
+    404: {"description": "Участок не найден"},
+    413: {"description": "Размер файла превышает 10 МБ"},
+    415: {"description": "Неподдерживаемый формат файла"},
+})
 async def upload_file(
     file: UploadFile = File(...),
     category: Literal["requisites", "site_photo", "other"] = Form("other"),
-    _user: User = Depends(get_current_user),
+    branch_id: str = Form(...),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> FileUploadResponse:
-    settings = get_settings()
-    orig_name = Path(file.filename or "file.bin").name
+    enforce_branch_scope(user, branch_id)
+    pages = await db.scalar(select(RoleAccessPolicy.pages).where(RoleAccessPolicy.role_code == user.role))
+    if not pages or not any(pages.get(page) == "edit" for page in ("chat", "crm")):
+        raise HTTPException(403, "Загрузка вложений запрещена вашей ролью")
+    if await db.get(Branch, branch_id) is None:
+        raise HTTPException(404, "Участок не найден")
+    orig_name = Path((file.filename or "").replace(chr(92), "/")).name
     ext = Path(orig_name).suffix.lower()
-    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
-        raise HTTPException(status_code=400, detail=f"Неподдерживаемый формат файла: {ext}")
+    if ext not in MIME_TYPES or len(orig_name) > 255 or any(ord(char) < 32 for char in orig_name):
+        raise HTTPException(415, "Неподдерживаемое имя или формат файла")
 
-    raw = await file.read()
+    raw = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="Размер файла превышает 10 МБ")
+    if not raw or not matches_type(ext, raw):
+        raise HTTPException(415, "Содержимое файла не соответствует формату")
 
-    file_id = f"file-{uuid.uuid4().hex[:10]}"
-    safe_filename = f"{file_id}{ext}"
-    base_dir = settings.upload_path
-    dest = (base_dir / safe_filename).resolve()
-    if not dest.is_relative_to(base_dir):
-        raise HTTPException(status_code=400, detail="Недопустимый путь сохранения файла")
-    dest.write_bytes(raw)
+    file_id = f"file-{uuid.uuid4().hex}"
+    await db.execute(text(
+        "INSERT INTO crm.attachments (id, branch_id, uploaded_by, name, mime_type, category, content) "
+        "VALUES (:id, :branch, :user, :name, :mime, :category, :content)"
+    ), {"id": file_id, "branch": branch_id, "user": user.id, "name": orig_name,
+        "mime": MIME_TYPES[ext], "category": category, "content": raw})
+    await db.commit()
 
     return FileUploadResponse(
         id=file_id,
         name=orig_name,
         size=len(raw),
-        mime_type=file.content_type or "application/octet-stream",
+        mime_type=MIME_TYPES[ext],
         category=category,
-        preview_url=f"/uploads/{safe_filename}",
+        preview_url=f"/api/v1/files/{file_id}",
     )
+
+
+@router.get("/files/{file_id}", response_class=Response, responses={
+    200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+    401: {"description": "Требуется авторизация"},
+    403: {"description": "Доступ к файлу запрещён"},
+    404: {"description": "Файл не найден"},
+})
+async def download_file(
+    file_id: str, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> Response:
+    metadata = (await db.execute(text(
+        "SELECT branch_id, uploaded_by, name, mime_type FROM crm.attachments WHERE id = :id"
+    ), {"id": file_id})).one_or_none()
+    if metadata is None:
+        raise HTTPException(404, "Файл не найден")
+    enforce_branch_scope(user, metadata.branch_id)
+    if metadata.uploaded_by != user.id:
+        pages = await db.scalar(select(RoleAccessPolicy.pages).where(RoleAccessPolicy.role_code == user.role))
+        if not pages or not any(pages.get(page) in {"view", "edit"} for page in ("chat", "crm")):
+            raise HTTPException(403, "Доступ к вложениям запрещён вашей ролью")
+    content = await db.scalar(text("SELECT content FROM crm.attachments WHERE id = :id"), {"id": file_id})
+    if content is None:
+        raise HTTPException(404, "Файл не найден")
+    return Response(content, media_type=metadata.mime_type, headers={
+        "Content-Disposition": "attachment; filename*=UTF-8''" + quote(metadata.name, safe=""),
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
 
 
 @router.post("/chat/confirm-work")

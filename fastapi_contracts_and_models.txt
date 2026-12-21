@@ -1,5 +1,10 @@
 АРХИВНАЯ СПЕЦИФИКАЦИЯ. Актуальные HTTP-контракты публикуются в /openapi.json приложения FastAPI. План выпуска — PRODUCTION_PLAN.txt.
 
+АКТУАЛЬНОЕ ДОПОЛНЕНИЕ — ВЛОЖЕНИЯ ЧАТА И CRM
+POST /api/v1/files/upload принимает multipart file, branch_id и необязательный category (requisites, site_photo, other). Требуется право редактирования чата или CRM и доступ к участку. Поддерживаются PNG, JPEG, WebP, PDF, DOCX, XLSX и UTF-8 TXT до 10 МБ. HTTP 201 возвращает id, name, size, mimeType, category и previewUrl. Содержимое хранится в crm.attachments.
+GET /api/v1/files/{file_id} выдаёт файл после проверки Bearer-авторизации и доступа к участку. Для чужой загрузки требуется право просмотра чата или CRM.
+При добавлении вложения к сделке или сообщению сервер проверяет идентификатор файла и принадлежность участку и читает метаданные из PostgreSQL.
+
 АКТУАЛЬНОЕ ДОПОЛНЕНИЕ — OCR МОТОЧАСОВ
 POST /api/v1/timesheets/ocr-meter и POST /api/v1/timesheets/ocr-shift принимают JSON с imageBase64 (JPEG/PNG, до 8 МБ), target (start/stop, по умолчанию stop) и необязательным устаревшим equipmentType.
 Оба маршрута принимают пустой запрос. HTTP 200 с success=false, extractedData=null и reason=no_image/unavailable/unreadable включает ручной ввод. При success=true extractedData содержит hourMeterPhotoConfidence (0–1), status=candidate и одно показание detectedStartHours или detectedEndHours. OCR читает одно показание с одного фото. Выработка и ГСМ определяются отдельно.

@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import List, Optional
 
 from pydantic import Field
@@ -73,3 +74,4 @@ class FleetBranchUpdate(CamelModel):
 class FleetBranchResponse(FleetBranchCreate):
     id: str
     fixed_overheads_total_rub: float = 0.0
+    document_flow_updated_at: datetime | None = None

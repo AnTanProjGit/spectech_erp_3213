@@ -68,7 +68,7 @@ interface FleetManagerViewProps {
   legalDocuments?: LegalDocument[];
   maxBotConfigs: Record<string, MaxCustomerBotConfig>;
   onUpdateMaxBotConfig: (branchId: string, config: MaxCustomerBotConfig) => void;
-  onSaveBranch: (branch: FleetBranch) => void;
+  onSaveBranch: (branch: FleetBranch) => Promise<FleetBranch | null>;
   onSelectBranchWorkspace: (branchId: string | 'all') => void;
   onSubmitDeal: (deal: CRMDeal) => void;
   onUpdateDeal: (deal: CRMDeal) => void;
@@ -208,6 +208,7 @@ export const FleetManagerView: React.FC<FleetManagerViewProps> = ({
   );
   const [subTab, setSubTab] = useState<FleetManagerTab>('forms');
   const [routingSavedNotice, setRoutingSavedNotice] = useState(false);
+  const [routingSaving, setRoutingSaving] = useState(false);
   const [selectedCustomerName, setSelectedCustomerName] = useState<string | null>(null);
   const [customerPeriodType, setCustomerPeriodType] = useState<'date' | 'month'>('month');
   const [customerPeriodDate, setCustomerPeriodDate] = useState<string>('2026-11-02');
@@ -367,17 +368,20 @@ export const FleetManagerView: React.FC<FleetManagerViewProps> = ({
     setTimeout(() => setConfirmSuccessNotice(null), 4000);
   };
 
-  const handleBranchFlowToggle = (
-    field: 'isolatedStreams' | 'isolateCrmAndErp',
-    value: boolean
+  const handleBranchFlowToggle = async (
+    changes: Partial<FleetBranch['documentFlow']>
   ) => {
-    onSaveBranch({
+    if (routingSaving) return;
+    setRoutingSavedNotice(false);
+    setRoutingSaving(true);
+    const saved = await onSaveBranch({
       ...currentBranch,
       documentFlow: {
         ...currentBranch.documentFlow,
-        [field]: value
+        ...changes
       }
-    });
+    }).finally(() => setRoutingSaving(false));
+    if (!saved) return;
     setRoutingSavedNotice(true);
     setTimeout(() => setRoutingSavedNotice(false), 2500);
   };
@@ -617,7 +621,8 @@ export const FleetManagerView: React.FC<FleetManagerViewProps> = ({
                 <input
                   type="checkbox"
                   checked={currentBranch.documentFlow.isolatedStreams}
-                  onChange={(e) => handleBranchFlowToggle('isolatedStreams', e.target.checked)}
+                  disabled={routingSaving}
+                  onChange={e => void handleBranchFlowToggle({ isolatedStreams: e.target.checked })}
                   className="rounded border-slate-600 bg-slate-800 text-amber-500"
                 />
               </label>
@@ -627,7 +632,8 @@ export const FleetManagerView: React.FC<FleetManagerViewProps> = ({
                 <input
                   type="checkbox"
                   checked={currentBranch.documentFlow.isolateCrmAndErp}
-                  onChange={(e) => handleBranchFlowToggle('isolateCrmAndErp', e.target.checked)}
+                  disabled={routingSaving}
+                  onChange={e => void handleBranchFlowToggle({ isolateCrmAndErp: e.target.checked })}
                   className="rounded border-slate-600 bg-slate-800 text-amber-500"
                 />
               </label>
@@ -636,17 +642,8 @@ export const FleetManagerView: React.FC<FleetManagerViewProps> = ({
                 <span className="text-slate-300">Базовый субъект 1С:</span>
                 <select
                   value={currentBranch.documentFlow.default1CSubject}
-                  onChange={(e) => {
-                    onSaveBranch({
-                      ...currentBranch,
-                      documentFlow: {
-                        ...currentBranch.documentFlow,
-                        default1CSubject: e.target.value as AccountingSubjectId
-                      }
-                    });
-                    setRoutingSavedNotice(true);
-                    setTimeout(() => setRoutingSavedNotice(false), 2500);
-                  }}
+                  disabled={routingSaving}
+                  onChange={e => void handleBranchFlowToggle({ default1CSubject: e.target.value as AccountingSubjectId })}
                   className="bg-slate-900 border border-slate-700 rounded px-2 py-1 text-xs text-slate-100 focus:outline-none focus:border-amber-500"
                 >
                   <option value="ooo_specialtech">ООО «SpecialTech»</option>

@@ -34,6 +34,7 @@ export interface BranchFixedOverheadItem {
 }
 
 export interface FleetBranch {
+  documentFlowUpdatedAt?: string | null;
   id: string;
   code: string;
   name: string;

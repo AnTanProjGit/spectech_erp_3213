@@ -94,6 +94,10 @@ async def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Ожидается access-токен",
         )
+    return await get_active_token_user(db, payload)
+
+
+async def get_active_token_user(db: AsyncSession, payload: Dict[str, Any]) -> User:
     user_id = payload.get("sub")
     if not user_id:
         raise HTTPException(
@@ -170,19 +174,23 @@ def require_permission(
     return _permission_guard
 
 
-def enforce_branch_scope(user: User, target_branch_id: Optional[str]) -> Optional[str]:
-    """Enforces branch isolation for non-executive roles tied to a specific branch."""
+def has_company_branch_access(user: User) -> bool:
     role_val = user.role.value if hasattr(user.role, "value") else str(user.role)
-    if role_val in {
+    return role_val in {
         SystemRoleEnum.admin.value,
         SystemRoleEnum.top_manager.value,
         SystemRoleEnum.accountant.value,
         SystemRoleEnum.lawyer.value,
-    }:
+    }
+
+
+def enforce_branch_scope(user: User, target_branch_id: Optional[str]) -> Optional[str]:
+    """Enforces branch isolation for users without company-wide access."""
+    if has_company_branch_access(user):
         return target_branch_id
-    if user.branch_id and target_branch_id and target_branch_id != "all" and target_branch_id != user.branch_id:
+    if not user.branch_id or target_branch_id not in (None, "all", user.branch_id):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Доступ к данным другого участка запрещён политикой изоляции",
         )
-    return user.branch_id or target_branch_id
+    return user.branch_id

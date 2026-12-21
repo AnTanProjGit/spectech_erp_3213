@@ -241,6 +241,12 @@ export interface ShiftMeterBaseline {
   shiftNumber: string | null;
 }
 
+export interface ExcelImportResult {
+  importedUnits: number;
+  importedShifts: number;
+  importedOrders: number;
+}
+
 export interface OcrPhoto {
   id: string;
   equipmentId: string | null;
@@ -540,7 +546,7 @@ export const fastApiClient = {
   setDriverReplacement: (equipmentId: string, payload: DriverReplacementRecord) =>
     apiRequest<DriverReplacementRecord>(
       `/drivers/replacements/${encodeURIComponent(equipmentId)}`,
-      { method: 'PUT', body: payload },
+      { method: 'PUT', body: { driverId: payload.driverId, reason: payload.reason } },
     ),
 
   clearDriverReplacement: (equipmentId: string) =>
@@ -562,12 +568,15 @@ export const fastApiClient = {
   postChatMessage: (payload: Omit<ChatMessage, 'id' | 'timestamp'>) =>
     apiRequest<ChatMessage>('/chat/messages', { method: 'POST', body: payload }),
 
-  uploadFile: (file: File, category: 'requisites' | 'site_photo' | 'other' = 'other') => {
+  uploadFile: (file: File, branchId: string, category: ChatAttachment['category'] = 'other') => {
     const fd = new FormData();
     fd.append('file', file);
     fd.append('category', category);
+    fd.append('branch_id', branchId);
     return apiRequest<ChatAttachment>('/files/upload', { method: 'POST', body: fd });
   },
+  downloadFile: (id: string) =>
+    apiRequest<Blob>('/files/' + encodeURIComponent(id), { rawResponse: true }),
 
   confirmWorkInChat: (payload: {
     branchId: string;
@@ -758,6 +767,6 @@ export const fastApiClient = {
     fd.append('file', file);
     fd.append('mode', mode);
     fd.append('branch_id', branchId);
-    return apiRequest('/exchange/excel/import', { method: 'POST', body: fd });
+    return apiRequest<ExcelImportResult>('/exchange/excel/import', { method: 'POST', body: fd });
   },
 };

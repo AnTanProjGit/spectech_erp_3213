@@ -347,7 +347,7 @@ export default function App() {
     runBackendSync('Смена активного участка', fastApiClient.setActiveBranch(branchId));
   };
 
-  const handleSaveBranch = (updatedBranch: FleetBranch) => {
+  const handleSaveBranch = async (updatedBranch: FleetBranch): Promise<FleetBranch | null> => {
     const prevBranch = branches.find(b => b.id === updatedBranch.id);
     const cleanCode =
       updatedBranch.code.trim().toUpperCase() || prevBranch?.code || 'FIL';
@@ -379,10 +379,9 @@ export default function App() {
       }
     };
 
-    setBranches(prev => prev.map(b => (b.id === normalizedBranch.id ? normalizedBranch : b)));
-    runBackendSync(
-      'Сохранение настроек участка',
-      fastApiClient.updateBranch(normalizedBranch.id, {
+    let saved: FleetBranch;
+    try {
+      saved = await fastApiClient.updateBranch(normalizedBranch.id, {
         code: normalizedBranch.code,
         name: normalizedBranch.name,
         city: normalizedBranch.city,
@@ -395,8 +394,12 @@ export default function App() {
         regularClients: normalizedBranch.regularClients,
         documentFlow: normalizedBranch.documentFlow,
         fixedOverheads: normalizedBranch.fixedOverheads
-      })
-    );
+      });
+      setBranches(prev => prev.map(b => (b.id === saved.id ? saved : b)));
+    } catch (error) {
+      setSyncNotice(`Сохранение настроек участка: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
 
     if (prevBranch) {
       const oldOrderPrefix = prevBranch.documentFlow.orderPrefix;
@@ -701,6 +704,7 @@ export default function App() {
         );
       }
     }
+    return saved;
   };
 
   const handleCreateBranch = (newBranch: FleetBranch) => {
@@ -2156,46 +2160,30 @@ export default function App() {
     );
   };
 
-  const handleSetReplacement = (
-    equipmentId: string,
-    record: DriverReplacementRecord | null
-  ) => {
-    setDriverReplacements(prev => {
-      const next = { ...prev };
-      if (record === null) {
-        delete next[equipmentId];
-      } else {
-        next[equipmentId] = record;
-      }
-      return next;
-    });
-    if (record === null) {
-      runBackendSync(
-        'Снятие замены машиниста',
-        fastApiClient.clearDriverReplacement(equipmentId)
-      );
-    } else {
-      runBackendSync(
-        'Назначение замены машиниста',
-        fastApiClient.setDriverReplacement(equipmentId, record)
-      );
+  const handleSetReplacement = async (equipmentId: string, record: DriverReplacementRecord | null) => {
+    try {
+      const saved = record ? await fastApiClient.setDriverReplacement(equipmentId, record) : null;
+      if (!record) await fastApiClient.clearDriverReplacement(equipmentId);
+      setDriverReplacements(prev => {
+        const next = { ...prev };
+        if (saved) next[equipmentId] = saved;
+        else delete next[equipmentId];
+        return next;
+      });
+    } catch (error) {
+      setSyncNotice(error instanceof Error ? error.message : String(error));
     }
   };
 
-  const handleSendChatMessage = (msg: Omit<ChatMessage, 'id' | 'timestamp'>) => {
-    const tempId = `chat-${Date.now()}`;
-    const newMsg: ChatMessage = {
-      ...msg,
-      id: tempId,
-      timestamp: formatNowTimestamp()
-    };
-    setChatMessages(prev => [...prev, newMsg]);
-    runBackendSync(
-      'Отправка сообщения в чат',
-      fastApiClient.postChatMessage(msg).then(created => {
-        setChatMessages(prev => prev.map(m => (m.id === tempId ? created : m)));
-      })
-    );
+  const handleSendChatMessage = async (msg: Omit<ChatMessage, 'id' | 'timestamp'>) => {
+    try {
+      const created = await fastApiClient.postChatMessage(msg);
+      setChatMessages(prev => [...prev, created]);
+      return true;
+    } catch (error) {
+      setSyncNotice(`Отправка сообщения в чат: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
   };
 
   const handleSendAttachmentToChat = (payload: {
@@ -2326,76 +2314,20 @@ export default function App() {
     );
   };
 
-  const handleImportExcelData = (
-    imported: {
-      equipmentList: Equipment[];
-      shiftReports: ShiftReport[];
-      orders: RentalOrder[];
-    },
-    mode: 'merge' | 'replace',
-    targetBranchId: string
-  ) => {
-    const resolvedBranchId =
-      targetBranchId || activeBranch?.id || branches[0]?.id || 'branch-hq';
-    const importedEquipment = (imported.equipmentList || []).map(e => ({
-      ...e,
-      branchId: resolvedBranchId
-    }));
-    const importedShifts = (imported.shiftReports || []).map(s => ({
-      ...s,
-      branchId: resolvedBranchId
-    }));
-    const importedOrders = (imported.orders || []).map(o => ({
-      ...o,
-      branchId: resolvedBranchId
-    }));
-
-    if (mode === 'replace') {
-      if (importedEquipment.length) {
-        setEquipmentList(prev => [
-          ...prev.filter(e => e.branchId !== resolvedBranchId),
-          ...importedEquipment
-        ]);
-      }
-      if (importedShifts.length) {
-        setShiftReports(prev => [
-          ...prev.filter(s => s.branchId !== resolvedBranchId),
-          ...importedShifts
-        ]);
-      }
-      if (importedOrders.length) {
-        setOrders(prev => [
-          ...prev.filter(o => o.branchId !== resolvedBranchId),
-          ...importedOrders
-        ]);
-      }
-    } else {
-      if (importedEquipment.length) {
-        setEquipmentList(prev => {
-          const map = new Map(
-            prev.map(e => [`${e.branchId}::${e.inventoryNumber}`, e])
-          );
-          importedEquipment.forEach(e => {
-            map.set(`${resolvedBranchId}::${e.inventoryNumber}`, e);
-          });
-          return Array.from(map.values());
-        });
-      }
-      if (importedShifts.length) {
-        setShiftReports(prev => [...importedShifts, ...prev]);
-      }
-      if (importedOrders.length) {
-        setOrders(prev => {
-          const map = new Map(
-            prev.map(o => [`${o.branchId}::${o.orderNumber}`, o])
-          );
-          importedOrders.forEach(o => {
-            map.set(`${resolvedBranchId}::${o.orderNumber}`, o);
-          });
-          return Array.from(map.values());
-        });
-      }
+  const handleImportExcelData = async (file: File, targetBranchId: string) => {
+    const result = await fastApiClient.importBranchExcel(file, 'merge', targetBranchId);
+    try {
+      const data = await fastApiClient.bootstrapWorkspace(targetBranchId);
+      setEquipmentList(prev => [...prev.filter(row => row.branchId !== targetBranchId),
+        ...data.equipmentList.filter(row => row.branchId === targetBranchId)]);
+      setShiftReports(prev => [...prev.filter(row => row.branchId !== targetBranchId),
+        ...data.shiftReports.filter(row => row.branchId === targetBranchId)]);
+      setOrders(prev => [...prev.filter(row => row.branchId !== targetBranchId),
+        ...data.orders.filter(row => row.branchId === targetBranchId)]);
+    } catch {
+      setSyncNotice('Импорт сохранён в PostgreSQL. Не удалось обновить экран. Перезагрузите страницу.');
     }
+    return result;
   };
 
   if (!authSession) {
@@ -2781,14 +2713,8 @@ export default function App() {
       <ExcelExchangeModal
         isOpen={isExcelModalOpen}
         onClose={() => setIsExcelModalOpen(false)}
-        data={{
-          equipmentList,
-          shiftReports,
-          deals,
-          orders,
-          branches,
-          activeBranch
-        }}
+        branches={branches}
+        activeBranch={activeBranch}
         onImportData={handleImportExcelData}
       />
 

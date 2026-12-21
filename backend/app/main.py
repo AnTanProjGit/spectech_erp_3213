@@ -16,7 +16,6 @@ settings = get_settings()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    settings.upload_path.mkdir(parents=True, exist_ok=True)
     yield
     await engine.dispose()
 
@@ -37,7 +36,6 @@ app.add_middleware(
 )
 
 app.include_router(api_v1_router)
-app.mount("/uploads", StaticFiles(directory=str(settings.upload_path)), name="uploads")
 
 
 @app.get("/api/v1/health", tags=["Health"])

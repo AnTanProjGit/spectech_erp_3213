@@ -31,6 +31,7 @@ from app.schemas.crm_erp import (
     CloseDealShiftRequest,
     ClosingDocumentRecord,
 )
+from app.services.attachments import resolve_attachment
 from app.services.branch_cascade import derive_act_services_prefix
 from app.services.closing_docs_service import calculate_vat, sync_closing_doc_to_source_and_legal
 from app.services.crm_service import (
@@ -139,7 +140,10 @@ async def create_deal(
         site_address=payload.site_address,
         doc_date=date.today(),
         manager=payload.manager,
-        attachments=[a.model_dump(by_alias=True) for a in payload.attachments],
+        attachments=[
+            (await resolve_attachment(db, attachment.id, payload.branch_id)).model_dump(by_alias=True)
+            for attachment in payload.attachments
+        ],
         stage_updated_at=datetime.now(timezone.utc),
     )
     db.add(deal)
@@ -168,7 +172,12 @@ async def update_deal(
     if "equipment_type" in data and data["equipment_type"] is not None:
         data["equipment_type"] = EquipmentTypeEnum(data["equipment_type"].value)
     if "attachments" in data and payload.attachments is not None:
-        data["attachments"] = [a.model_dump(by_alias=True) for a in payload.attachments]
+        existing = {item.get("id"): item for item in (deal.attachments or [])}
+        data["attachments"] = [
+            existing[attachment.id] if attachment.id in existing else
+            (await resolve_attachment(db, attachment.id, deal.branch_id)).model_dump(by_alias=True)
+            for attachment in payload.attachments
+        ]
 
     if "assigned_driver_id" in data and data["assigned_driver_id"]:
         drv = (

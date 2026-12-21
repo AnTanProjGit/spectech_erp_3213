@@ -38,7 +38,7 @@ interface AdminPanelViewProps {
   branches: FleetBranch[];
   equipmentList: Equipment[];
   onSaveConfig: (next: SystemAdminConfig) => void;
-  onSaveBranch: (branch: FleetBranch) => void;
+  onSaveBranch: (branch: FleetBranch) => Promise<FleetBranch | null>;
   onUpdateEquipmentList: (nextList: Equipment[]) => void;
   onOpenKnowledgeBase: () => void;
   onOpenTimesheets: () => void;

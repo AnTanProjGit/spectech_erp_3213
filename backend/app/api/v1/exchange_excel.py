@@ -1,27 +1,27 @@
 import io
-import uuid
-from datetime import date
+from math import isfinite
+from xml.etree.ElementTree import ParseError
+from zipfile import BadZipFile, ZipFile
 from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Response, UploadFile
 from openpyxl import Workbook, load_workbook
-from sqlalchemy import delete, select
+from openpyxl.utils.exceptions import InvalidFileException
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import enforce_branch_scope, get_current_user
+from app.core.security import enforce_branch_scope, get_current_user, has_company_branch_access, require_roles
 from app.models.admin import User
-from app.models.crm import CRMDeal
+from app.models.branch import Branch
 from app.models.enums import (
-    AccountingSubjectEnum,
-    ClientTypeEnum,
     EquipmentStatusEnum,
-    EquipmentTypeEnum,
-    OrderStatusEnum,
+    SystemRoleEnum,
 )
 from app.models.erp import RentalOrder
 from app.models.fleet import Equipment
 from app.models.forms import ShiftReport
+from app.schemas.base import CamelModel
 from app.services.analytics_service import build_consolidated_summary, serialize_equipment
 from app.services.serializers import build_driver_profiles
 
@@ -40,6 +40,8 @@ async def export_excel(
     default_ws = wb.active
 
     if scope == "branches_summary":
+        if not has_company_branch_access(current_user):
+            raise HTTPException(403, "Нет доступа к сводке по всем участкам")
         summary = await build_consolidated_summary(db, period_label=period_label)
         ws1 = default_ws
         ws1.title = "Прибыли по участкам"
@@ -97,6 +99,8 @@ async def export_excel(
             detail="Операционная выгрузка Excel разрешена строго по одному конкретному branch_id (режим 'all' запрещён)",
         )
     scoped = enforce_branch_scope(current_user, branch_id)
+    if await db.get(Branch, scoped) is None:
+        raise HTTPException(404, "Участок не найден")
 
     first_sheet_used = False
 
@@ -180,6 +184,9 @@ async def export_excel(
                 days_str,
             ])
 
+    metadata = wb.create_sheet("Участок")
+    metadata.append(["branch_id", scoped])
+    metadata.sheet_state = "hidden"
     buf = io.BytesIO()
     wb.save(buf)
     return Response(
@@ -189,133 +196,126 @@ async def export_excel(
     )
 
 
-@router.post("/import")
+class ExcelImportResult(CamelModel):
+    success: bool = True
+    branch_id: str
+    imported_units: int
+    imported_shifts: int
+    imported_orders: int
+    mode: Literal["merge"] = "merge"
+
+
+# The exported register also contains financial totals and historical readings.
+# Import only the editable columns so dependent records and accounting stay consistent.
+IMPORT_SHEETS = {
+    "Парк техники": (Equipment, Equipment.inventory_number, ("Инв. №", "Наименование", "Тип", "Гос. номер", "Статус", "Объект", "Часы мес.")),
+    "Смены ЭСМ-7": (ShiftReport, ShiftReport.shift_number, ("№ смены", "Дата", "Техника ID", "Машинист", "Объект")),
+    "Заказы-наряды": (RentalOrder, RentalOrder.order_number, ("№ заказа", "Заказчик", "Техника ID", "Объект")),
+}
+MAX_XLSX_BYTES = 10 * 1024 * 1024
+
+
+def required_text(cell: object, limit: int) -> str:
+    value = str(cell).strip() if cell is not None else ""
+    if not value or len(value) > limit or "\x00" in value:
+        raise ValueError
+    return value
+
+
+async def merge_register(db: AsyncSession, workbook, title: str, branch_id: str) -> int:
+    model, identifier, headers = IMPORT_SHEETS[title]
+    ws = workbook[title]
+    rows = ws.iter_rows(max_col=len(headers), values_only=True)
+    if next(rows, ()) != headers:
+        raise HTTPException(422, f"Лист «{title}»: заголовки должны совпадать с выгрузкой")
+    seen = set()
+    for number, row in enumerate(rows, start=2):
+        if all(cell is None for cell in row):
+            continue
+        try:
+            key = required_text(row[0], 64)
+            if key in seen:
+                raise HTTPException(422, f"Лист «{title}», строка {number}: повтор идентификатора")
+            seen.add(key)
+            record = await db.scalar(select(model).where(
+                model.branch_id == branch_id, identifier == key,
+            ).with_for_update())
+            if record is None:
+                raise HTTPException(422, f"Лист «{title}», строка {number}: запись не найдена на участке")
+            if model is Equipment:
+                record.name = required_text(row[1], 255)
+                record.status = EquipmentStatusEnum(required_text(row[4], 32))
+                record.assigned_site = required_text(row[5], 255) if row[5] is not None else None
+                hours = float(row[6])
+                if not isfinite(hours) or hours < 0:
+                    raise ValueError
+                record.month_hours = hours
+            else:
+                if row[2] != record.equipment_id:
+                    raise HTTPException(422, f"Лист «{title}», строка {number}: техника не совпадает с записью")
+                if model is ShiftReport:
+                    record.operator_name = required_text(row[3], 150)
+                    record.site_name = required_text(row[4], 255)
+                else:
+                    record.client_name = required_text(row[1], 255)
+                    record.site_address = required_text(row[3], 2048)
+        except (TypeError, ValueError) as exc:
+            raise HTTPException(422, f"Лист «{title}», строка {number}: неверное значение или пустое поле") from exc
+    return len(seen)
+
+
+@router.post("/import", response_model=ExcelImportResult, responses={
+    400: {"description": "Не выбран конкретный участок"},
+    403: {"description": "Импорт не разрешён"},
+    404: {"description": "Участок не найден"},
+    409: {"description": "Режим массовой замены отключён"},
+    413: {"description": "Размер книги превышает лимит"},
+})
 async def import_excel(
     file: UploadFile = File(...),
     mode: Literal["merge", "replace"] = Form("merge"),
     branch_id: str = Form(...),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(
+        require_roles(SystemRoleEnum.admin, SystemRoleEnum.top_manager, SystemRoleEnum.fleet_manager)
+    ),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> ExcelImportResult:
     if not branch_id or branch_id == "all":
-        raise HTTPException(
-            status_code=400,
-            detail="Импорт Excel разрешён строго в конкретный участок branch_id (значение 'all' запрещено)",
-        )
+        raise HTTPException(400, "Выберите конкретный участок для импорта")
     enforce_branch_scope(current_user, branch_id)
-
-    raw = await file.read()
-    try:
-        wb = load_workbook(filename=io.BytesIO(raw), data_only=True)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail="Некорректный формат файла .xlsx") from exc
-
+    branch = await db.scalar(select(Branch).where(Branch.id == branch_id).with_for_update())
+    if branch is None:
+        raise HTTPException(404, "Участок не найден")
     if mode == "replace":
-        # Strictly scoped to target branch_id
-        await db.execute(delete(ShiftReport).where(ShiftReport.branch_id == branch_id))
-        await db.execute(delete(RentalOrder).where(RentalOrder.branch_id == branch_id))
-        await db.execute(delete(CRMDeal).where(CRMDeal.branch_id == branch_id))
-        await db.execute(delete(Equipment).where(Equipment.branch_id == branch_id))
-        await db.flush()
+        raise HTTPException(409, "Используйте обновление по идентификаторам. Массовая замена связанных записей недоступна.")
 
-    imported_units = 0
-    imported_shifts = 0
-    imported_orders = 0
-
-    if "Парк техники" in wb.sheetnames:
-        ws = wb["Парк техники"]
-        for row in ws.iter_rows(min_row=2, values_only=True):
-            if not row or not row[0]:
-                continue
-            inv = str(row[0]).strip()
-            name = str(row[1] or inv)
-            eq_type_raw = str(row[2] or "excavator")
-            eq_type = (
-                EquipmentTypeEnum(eq_type_raw)
-                if eq_type_raw in {e.value for e in EquipmentTypeEnum}
-                else EquipmentTypeEnum.excavator
-            )
-            plate = str(row[3] or "Б/Н")
-            st_raw = str(row[4] or "available")
-            st = EquipmentStatusEnum(st_raw) if st_raw in {s.value for s in EquipmentStatusEnum} else EquipmentStatusEnum.available
-            site = str(row[5]) if len(row) > 5 and row[5] else None
-            hours = float(row[6] or 0) if len(row) > 6 else 0.0
-
-            existing_eq = (
-                await db.execute(
-                    select(Equipment).where(Equipment.branch_id == branch_id, Equipment.inventory_number == inv)
-                )
-            ).scalar_one_or_none()
-            if existing_eq:
-                existing_eq.name = name
-                existing_eq.status = st
-                existing_eq.assigned_site = site
-                existing_eq.month_hours = hours
-            else:
-                db.add(
-                    Equipment(
-                        id=f"eq-{uuid.uuid4().hex[:10]}",
-                        branch_id=branch_id,
-                        inventory_number=inv,
-                        name=name,
-                        equipment_type=eq_type,
-                        brand=name.split()[0],
-                        plate_number=plate,
-                        vin=f"VIN-{uuid.uuid4().hex[:12].upper()}",
-                        year=2023,
-                        owner="ООО «SpecialTech»",
-                        status=st,
-                        assigned_site=site,
-                        month_hours=hours,
-                    )
-                )
-            imported_units += 1
-
-    if "Заказы-наряды" in wb.sheetnames:
-        ws = wb["Заказы-наряды"]
-        for row in ws.iter_rows(min_row=2, values_only=True):
-            if not row or not row[0]:
-                continue
-            order_num = str(row[0]).strip()
-            client_name = str(row[1] or "Контрагент")
-            eq_id = str(row[2] or "")
-            site = str(row[3] or "Объект")
-            existing_order = (
-                await db.execute(
-                    select(RentalOrder).where(
-                        RentalOrder.branch_id == branch_id, RentalOrder.order_number == order_num
-                    )
-                )
-            ).scalar_one_or_none()
-            if existing_order:
-                existing_order.client_name = client_name
-                existing_order.site_address = site
-            else:
-                db.add(
-                    RentalOrder(
-                        id=f"ro-{uuid.uuid4().hex[:10]}",
-                        branch_id=branch_id,
-                        equipment_id=eq_id or f"eq-{uuid.uuid4().hex[:6]}",
-                        order_number=order_num,
-                        client_name=client_name,
-                        client_type=ClientTypeEnum.legal_entity,
-                        accounting_subject=AccountingSubjectEnum.ooo_specialtech,
-                        operator_name="Машинист",
-                        site_address=site,
-                        doc_date=date.today(),
-                        end_date=date.today(),
-                        planned_hours=int(row[6] or 8) if len(row) > 6 and row[6] else 8,
-                        status=OrderStatusEnum.active,
-                    )
-                )
-            imported_orders += 1
-
-    await db.commit()
-    return {
-        "success": True,
-        "branchId": branch_id,
-        "importedUnits": imported_units,
-        "importedShifts": imported_shifts,
-        "importedOrders": imported_orders,
-        "mode": mode,
-    }
+    raw = await file.read(MAX_XLSX_BYTES + 1)
+    if len(raw) > MAX_XLSX_BYTES:
+        raise HTTPException(413, "Размер книги превышает 10 МБ")
+    try:
+        with ZipFile(io.BytesIO(raw)) as archive:
+            if sum(item.file_size for item in archive.infolist()) > 50 * 1024 * 1024:
+                raise HTTPException(413, "Содержимое книги после распаковки превышает 50 МБ")
+        workbook = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
+    except (BadZipFile, InvalidFileException, ParseError, ValueError, KeyError, OSError, IndexError) as exc:
+        raise HTTPException(422, "Некорректный формат файла XLSX") from exc
+    try:
+        if "Участок" in workbook and workbook["Участок"]["B1"].value != branch_id:
+            raise HTTPException(422, "Книга выгружена для другого участка")
+        counts = {}
+        for title in IMPORT_SHEETS:
+            if title in workbook:
+                counts[title] = await merge_register(db, workbook, title, branch_id)
+        if not any(counts.values()):
+            raise HTTPException(422, "В книге нет строк техники, смен или заказов для обновления")
+        await db.commit()
+        return ExcelImportResult(
+            branch_id=branch_id,
+            imported_units=counts.get("Парк техники", 0),
+            imported_shifts=counts.get("Смены ЭСМ-7", 0),
+            imported_orders=counts.get("Заказы-наряды", 0),
+        )
+    except ParseError as exc:
+        raise HTTPException(422, "Повреждён XML листа XLSX") from exc
+    finally:
+        workbook.close()
