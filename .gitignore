@@ -1,0 +1,9 @@
+node_modules/
+build/
+dist/
+backend/ocr_models/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example

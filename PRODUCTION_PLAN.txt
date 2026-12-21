@@ -1,0 +1,178 @@
+SPECIALTECH AI ERP — ПЛАН ВЫПУСКА
+Аудит рабочей копии от 21.12.2026
+
+СТАТУС
+Локальная сборка пригодна для дальнейшей разработки. Допуск к production пока не подтверждён. Реестр ниже отражает сверку методов и путей OpenAPI и дополнен контрактами OCR. Проверка схем запросов и ответов, транзакций с PostgreSQL и сценариев по ролям входит в P0.
+
+ЧТО ИЗМЕНИЛОСЬ
+- В разработке Vite на 127.0.0.1:3000 обращается к FastAPI на 127.0.0.1:8000 напрямую. Сборка использует относительный /api/v1. Express и его зависимости удалены.
+- OCR моточасов подключён к Tesseract. Веса, настройки и успешные распознавания с фото хранятся в PostgreSQL. Выбранный результат связывается со сменой при её сохранении. Интерфейс показывает время сохранения результата, настройки и последнего стопа. Без фото, рабочего движка, весов или уверенного результата действует ручной ввод.
+- При пустом «Моточасы старт» берётся сохранённый «Стоп смены» по этой машине и филиалу на дату смены. При отсутствии истории берётся значение из карточки техники. Пустой «Стоп смены» равен старту, наработка равна нулю. Сервер повторно определяет показания для пропущенных полей при записи.
+- Имитации использовались для проверки фронтенда. При переводе сценариев в продукт сохранять пользовательский процесс, заменять имитацию рабочим обработчиком и проверять поведение при недоступной интеграции. Аналитик использует /api/v1/ai/query, URL локальной модели берётся из серверной конфигурации.
+- Проверки 1С и телематики сообщают об ошибке сети. HTTP HEAD подтверждает только доступность HTTP-узла. Авторизация, обмен и протоколы датчиков требуют отдельной проверки на стенде.
+
+P0 — УСЛОВИЯ ПИЛОТА
+1. Контракты. В CI генерировать типы клиента из OpenAPI, устранить DTO с any/unknown для рабочих запросов и добавить схемы для нетипизированных ответов. Сравнить обязательность полей, aliases, enum, nullable, даты, точность денежных полей и коды ошибок. Покрыть JSON, multipart и выгрузку XLSX. Приёмка — используемые клиентом операции проходят проверку схем и сценариев, изменения контрактов видны в CI.
+2. Доступ. Проверить матрицу ролей и филиалов на всех чтениях и записях, включая workspace, документы, чат, выгрузки и ИИ. Сейчас /uploads обслуживается как статический каталог. Перенести файлы за авторизованную выдачу и проверить принадлежность филиалу, лимит размера и тип файла. Ограничить операции сетевой диагностики доверенными ролями и разрешёнными адресами на стороне сервера.
+3. Сессии и настройка. Обязательные секреты и HTTPS, настройки CORS для окружения, ограничение частоты входа, отключение первичной установки после ввода. Определить отзыв refresh-токенов и проверку актуальности учётной записи. Исключить демо-учётные записи и демоданные при инициализации production.
+4. PostgreSQL. В backend/alembic отсутствует история ревизий. Создать базовую ревизию, проверить обновление копии существующей базы и установку с нуля. Разделить схему, обязательные справочники и тестовые данные. Проверить резервное копирование и восстановление на отдельном стенде.
+5. Основные сценарии. Обработчики App.tsx часто запускают запись через runBackendSync. Проверить отображение отказа и откат оптимистичных обновлений, повтор запроса и конкурирующие записи. Пройти вход, выбор филиала, CRM → заказ → смена → утверждение → акт → счёт → оплата, подмену водителя, импорт и выгрузку. Проверить сверку сумм и статусов после перезагрузки.
+
+P1 — ФУНКЦИИ И ПРОМЫШЛЕННАЯ ЭКСПЛУАТАЦИЯ
+6. Интеграции. Проверить настоящий обмен 1С по каждому субъекту и приём датчиков от согласованного поставщика. Для MAX подтвердить отправку и приём через провайдер, отделить локальный предпросмотр от доставки. Для OCR установить Tesseract на стенде, загрузить рабочие веса, измерить точность на фотографиях реальных счётчиков, согласовать порог и проверить пустой ввод на нескольких машинах и филиалах. Для аудита спроектировать хранение фото и результата распознавания с подтверждением оператора. Распознавание путевых листов требует отдельного контракта полей и набора размеченных документов. Для LLM/RAG определить доступный провайдер, правила передачи корпоративных данных и проверяемые источники. Функции без подтверждённой интеграции держать вне релиза.
+7. Развёртывание. Воспроизводимые зависимости, автоматическая поставка, централизованные журналы и метрики, health/readiness, оповещения, откат и инструкция дежурному. Отдельно проверить фронтенд на 3000 и сборку с FastAPI на одном адресе. Начальный JS-бандл около 1,69 МБ, разбить по тяжёлым разделам и зафиксировать бюджет.
+8. Выпуск. Пройти приёмку на копии данных, нагрузочный прогон с целевым числом пользователей и восстановление в установленный срок. Решение о выпуске принимается после закрытия P0 и приёмки обязательных интеграций.
+
+РЕЕСТР OPENAPI
+SPA — операция присутствует в клиенте, API — опубликована сервером. Коды ниже взяты из OpenAPI и отражают задокументированные ответы. Полные схемы и параметры доступны в /openapi.json.
+API GET /api/v1/admin/config -> 200
+SPA PUT /api/v1/admin/config -> 200, 422
+SPA PATCH /api/v1/admin/confirmation-gate -> 200, 422
+API PUT /api/v1/admin/llm -> 200, 422
+API PUT /api/v1/admin/rag -> 200, 422
+API PUT /api/v1/admin/roles/{role_id} -> 200, 422
+API GET /api/v1/admin/table-registry -> 200, 422
+API PUT /api/v1/admin/tables/{table_id} -> 200, 422
+API GET /api/v1/admin/users -> 200
+API PATCH /api/v1/admin/users/{user_id} -> 200, 422
+API POST /api/v1/admin/users/{user_id}/reset-password -> 200, 422
+API GET /api/v1/ai/anomalies/active -> 200, 422
+SPA PATCH /api/v1/ai/anomalies/{anomaly_id}/resolve -> 200, 422
+SPA POST /api/v1/ai/query -> 200, 422
+API GET /api/v1/analytics/branches-consolidated -> 200, 422
+API GET /api/v1/analytics/customers -> 200, 422
+API GET /api/v1/analytics/direct-costs -> 200, 422
+API GET /api/v1/analytics/equipment-ranking -> 200, 422
+API GET /api/v1/analytics/fixed-overheads -> 200, 422
+API GET /api/v1/analytics/periods -> 200, 422
+API POST /api/v1/analytics/periods/close -> 200, 422
+SPA POST /api/v1/auth/bootstrap-password -> 200, 422
+SPA GET /api/v1/auth/bootstrap-status -> 200
+SPA POST /api/v1/auth/login -> 200, 422
+SPA GET /api/v1/auth/me -> 200
+SPA POST /api/v1/auth/refresh -> 200, 422
+API POST /api/v1/auth/register -> 201, 422
+SPA GET /api/v1/branches -> 200
+SPA POST /api/v1/branches -> 201, 422
+SPA PATCH /api/v1/branches/{branch_id} -> 200, 422
+API PUT /api/v1/branches/{branch_id}/overheads -> 200, 422
+API GET /api/v1/branches/{branch_id}/overheads/{item_id}/details -> 200, 422
+API PUT /api/v1/branches/{branch_id}/overheads/{item_id}/details -> 200, 422
+API PATCH /api/v1/branches/{branch_id}/overheads/{item_id}/visibility -> 200, 422
+SPA POST /api/v1/chat/agent -> 200, 422
+SPA POST /api/v1/chat/confirm-work -> 200, 422
+API GET /api/v1/chat/messages -> 200, 422
+SPA POST /api/v1/chat/messages -> 201, 422
+API GET /api/v1/closing-docs -> 200, 422
+SPA POST /api/v1/closing-docs -> 201, 422
+SPA POST /api/v1/closing-docs/close-volume -> 201, 422
+SPA POST /api/v1/closing-docs/invoices/issue -> 201, 422
+SPA PATCH /api/v1/closing-docs/invoices/{source_type}/{source_id}/status -> 200, 422
+API GET /api/v1/closing-docs/{doc_id}/items -> 200, 422
+API PUT /api/v1/closing-docs/{doc_id}/items -> 200, 422
+API GET /api/v1/closing-docs/{doc_id}/render -> 200, 422
+SPA POST /api/v1/crm/deals -> 201, 422
+SPA POST /api/v1/crm/deals/archive-expired -> 200
+API GET /api/v1/crm/deals/kanban -> 200, 422
+SPA PATCH /api/v1/crm/deals/{deal_id} -> 200, 422
+SPA POST /api/v1/crm/deals/{deal_id}/close-shift -> 200, 422
+SPA POST /api/v1/crm/deals/{deal_id}/close-volume -> 201, 422
+SPA PATCH /api/v1/crm/deals/{deal_id}/stage -> 200, 422
+API GET /api/v1/customers -> 200, 422
+API POST /api/v1/customers -> 201, 422
+API PATCH /api/v1/customers/{customer_id} -> 200, 422
+API GET /api/v1/customers/{customer_id}/balances -> 200, 422
+API GET /api/v1/customers/{customer_id}/contacts -> 200, 422
+API POST /api/v1/customers/{customer_id}/contacts -> 201, 422
+API DELETE /api/v1/customers/{customer_id}/contacts/{contact_id} -> 200, 422
+API GET /api/v1/customers/{customer_id}/sites -> 200, 422
+API POST /api/v1/customers/{customer_id}/sites -> 201, 422
+API PATCH /api/v1/customers/{customer_id}/sites/{site_id} -> 200, 422
+SPA POST /api/v1/driver-bot/card-expenses -> 201, 422
+SPA GET /api/v1/driver-bot/monthly-reconciliation/{driver_id} -> 200, 422
+API GET /api/v1/drivers -> 200, 422
+SPA POST /api/v1/drivers -> 201, 422
+API GET /api/v1/drivers/payroll/monthly -> 200, 422
+API POST /api/v1/drivers/payroll/monthly/recalculate -> 200, 422
+SPA DELETE /api/v1/drivers/replacements/{equipment_id} -> 200, 422
+SPA PUT /api/v1/drivers/replacements/{equipment_id} -> 200, 422
+SPA PATCH /api/v1/drivers/{driver_id} -> 200, 422
+API PUT /api/v1/drivers/{driver_id}/timesheet -> 200, 422
+SPA GET /api/v1/exchange/excel/export -> 200, 422
+SPA POST /api/v1/exchange/excel/import -> 200, 422
+SPA POST /api/v1/files/upload -> 201, 422
+API GET /api/v1/fleet/categories -> 200
+API GET /api/v1/fleet/equipment -> 200, 422
+API POST /api/v1/fleet/equipment -> 201, 422
+SPA PUT /api/v1/fleet/equipment/bulk-costs -> 200, 422
+API GET /api/v1/fleet/equipment/{equipment_id} -> 200, 422
+SPA PATCH /api/v1/fleet/equipment/{equipment_id} -> 200, 422
+SPA PATCH /api/v1/fleet/equipment/{equipment_id}/status -> 200, 422
+API GET /api/v1/fleet/equipment/{equipment_id}/tariffs -> 200, 422
+API POST /api/v1/fleet/equipment/{equipment_id}/tariffs -> 201, 422
+SPA GET /api/v1/health -> 200
+API GET /api/v1/integrations/1c/config -> 200
+SPA PUT /api/v1/integrations/1c/config -> 200, 422
+API POST /api/v1/integrations/1c/routing/resolve -> 200, 422
+API POST /api/v1/integrations/1c/sync -> 200, 422
+API GET /api/v1/integrations/1c/sync-logs -> 200, 422
+SPA POST /api/v1/integrations/1c/test-connection -> 200, 422
+API GET /api/v1/knowledge/docs -> 200, 422
+API POST /api/v1/knowledge/docs -> 201, 422
+SPA POST /api/v1/knowledge/reindex -> 200, 422
+API POST /api/v1/knowledge/search -> 200, 422
+API GET /api/v1/legal/disputes -> 200, 422
+API POST /api/v1/legal/disputes -> 201, 422
+API PATCH /api/v1/legal/disputes/{dispute_id} -> 200, 422
+API GET /api/v1/legal/documents -> 200, 422
+SPA POST /api/v1/legal/documents -> 201, 422
+SPA POST /api/v1/legal/documents/auto-from-customer -> 200, 422
+SPA POST /api/v1/legal/documents/import -> 201, 422
+SPA PATCH /api/v1/legal/documents/{doc_id} -> 200, 422
+API GET /api/v1/legal/documents/{doc_id}/export -> 200, 422
+SPA POST /api/v1/legal/documents/{doc_id}/publish-to-kb -> 201, 422
+SPA POST /api/v1/legal/export-log -> 200, 422
+API GET /api/v1/legal/history -> 200
+API GET /api/v1/maintenance/logs -> 200, 422
+API POST /api/v1/maintenance/logs -> 201, 422
+API GET /api/v1/maintenance/schedules -> 200, 422
+API PUT /api/v1/maintenance/schedules/{equipment_id} -> 200, 422
+API GET /api/v1/max-bot/config/{branch_id} -> 200, 422
+SPA PUT /api/v1/max-bot/config/{branch_id} -> 200, 422
+API POST /api/v1/max-bot/dispatch -> 200, 422
+API POST /api/v1/max-bot/webhook -> 201, 422
+API GET /api/v1/notifications -> 200, 422
+SPA POST /api/v1/notifications/mark-read -> 200, 422
+API GET /api/v1/notifications/settings -> 200
+SPA PUT /api/v1/notifications/settings -> 200, 422
+API GET /api/v1/rentals/orders -> 200, 422
+SPA POST /api/v1/rentals/orders -> 201, 422
+SPA PATCH /api/v1/rentals/orders/{order_id}/toggle-act -> 200, 422
+API GET /api/v1/subrent/contractors -> 200, 422
+API POST /api/v1/subrent/contractors -> 201, 422
+API GET /api/v1/subrent/contracts -> 200, 422
+API POST /api/v1/subrent/contracts -> 201, 422
+API GET /api/v1/subrent/equipment -> 200, 422
+API POST /api/v1/subrent/equipment -> 201, 422
+API GET /api/v1/subrent/settlements -> 200, 422
+API POST /api/v1/subrent/settlements/{settlement_id}/pay -> 200, 422
+API GET /api/v1/subrent/shifts -> 200, 422
+API POST /api/v1/subrent/shifts -> 201, 422
+SPA PUT /api/v1/telemetry/bindings/{equipment_id} -> 200, 422
+API GET /api/v1/telemetry/settings -> 200
+API PUT /api/v1/telemetry/settings -> 200, 422
+SPA POST /api/v1/telemetry/test-connection -> 200, 422
+API POST /api/v1/telemetry/webhook -> 200, 422
+API POST /api/v1/timesheets/ocr-meter -> 200, 422
+SPA POST /api/v1/timesheets/ocr-shift -> 200, 422
+SPA GET /api/v1/timesheets/meter-baseline/{equipment_id} -> 200, 422
+SPA GET /api/v1/admin/ocr -> 200
+SPA PUT /api/v1/admin/ocr -> 200, 422
+SPA POST /api/v1/admin/ocr/models -> 201, 422
+API GET /api/v1/timesheets/shifts -> 200, 422
+SPA POST /api/v1/timesheets/shifts/submit -> 201, 422
+SPA POST /api/v1/timesheets/shifts/{shift_id}/approve -> 200, 422
+SPA PATCH /api/v1/timesheets/shifts/{shift_id}/moderate -> 200, 422
+API POST /api/v1/timesheets/shifts/{shift_id}/moderate -> 200, 422
+SPA PUT /api/v1/workspace/active-branch -> 200, 422
+SPA GET /api/v1/workspace/bootstrap -> 200, 422
