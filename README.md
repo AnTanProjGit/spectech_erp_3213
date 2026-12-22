@@ -190,6 +190,8 @@ bun run build
 
 ## 7. Запуск полной связки PostgreSQL 17 + Python FastAPI + Frontend (на ПК или сервере)
 
+Для контейнерного демо см. [запуск MVP в Docker и публикацию из GitHub](deploy/MVP.md).
+
 ### Шаг 1. База данных PostgreSQL 17
 ```bash
 # 1. Создать базу данных
