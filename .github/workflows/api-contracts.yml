@@ -8,6 +8,21 @@ permissions:
 jobs:
   contracts:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: buildingmachinedb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d buildingmachinedb"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgresql+asyncpg://postgres:postgres@127.0.0.1:5432/buildingmachinedb
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -21,6 +36,7 @@ jobs:
           bun-version: '1.4.5'
       - run: python -m pip install -r backend/requirements.txt
       - run: bun install --frozen-lockfile
+      - run: python -B backend/init_db.py --if-missing
       - run: python -B -m unittest -v test_api_contracts
         working-directory: backend
       - run: python -B backend/export_openapi.py openapi.json

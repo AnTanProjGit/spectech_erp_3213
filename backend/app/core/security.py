@@ -136,33 +136,40 @@ def require_roles(*allowed_roles: SystemRoleEnum) -> Callable:
     return _guard
 
 
+async def load_role_policy(db: AsyncSession, user: User) -> RoleAccessPolicy | None:
+    return await db.scalar(select(RoleAccessPolicy).where(RoleAccessPolicy.role_code == user.role))
+
+
+def can_view_page(policy: RoleAccessPolicy | None, page: str) -> bool:
+    return policy is not None and (policy.pages or {}).get(page) in {"view", "edit"}
+
+
+def enforce_page_permission(
+    policy: RoleAccessPolicy | None, page: str, min_level: str = "view",
+) -> None:
+    actual = (policy.pages or {}).get(page, "hidden") if policy else "hidden"
+    allowed = {"view", "edit"} if min_level == "view" else {"edit"}
+    if actual not in allowed:
+        raise HTTPException(403, f"Доступ к разделу '{page}' запрещён вашей ролью")
+
+
 def require_permission(
     page: Optional[str] = None,
     min_level: str = "view",
     field: Optional[str] = None,
 ) -> Callable:
-    level_rank = {"hidden": 0, "view": 1, "edit": 2}
-
     async def _permission_guard(
         user: User = Depends(get_current_user),
         db: AsyncSession = Depends(get_db),
     ) -> User:
-        res = await db.execute(
-            select(RoleAccessPolicy).where(RoleAccessPolicy.role_code == user.role)
-        )
-        policy = res.scalar_one_or_none()
+        policy = await load_role_policy(db, user)
         if not policy:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail="Политика доступа роли не настроена",
             )
         if page:
-            actual = (policy.pages or {}).get(page, "hidden")
-            if level_rank.get(actual, 0) < level_rank.get(min_level, 1):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=f"Доступ к разделу '{page}' запрещён вашей ролью",
-                )
+            enforce_page_permission(policy, page, min_level)
         if field:
             if not bool((policy.fields or {}).get(field, False)):
                 raise HTTPException(

@@ -11,7 +11,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import enforce_branch_scope, get_current_user, has_company_branch_access, require_roles
+from app.core.security import (
+    enforce_branch_scope, enforce_page_permission, get_current_user,
+    has_company_branch_access, load_role_policy, require_roles,
+)
 from app.models.admin import User
 from app.models.branch import Branch
 from app.models.enums import (
@@ -47,6 +50,20 @@ async def export_excel(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
+    pages = {
+        "all": ("fleet", "timesheets", "rentals"),
+        "fleet": ("fleet",),
+        "shifts": ("timesheets",),
+        "orders": ("rentals",),
+        "branches_summary": ("branches",),
+        "timesheet_t13": ("timesheets",),
+    }
+    policy = await load_role_policy(db, current_user)
+    for page in pages[scope]:
+        enforce_page_permission(policy, page)
+    fields = (policy.fields or {}) if policy else {}
+    if scope == "branches_summary" and not fields.get("canViewFinancialMargin"):
+        raise HTTPException(403, "Нет доступа к финансовой сводке")
     wb = Workbook()
     default_ws = wb.active
 
@@ -125,11 +142,13 @@ async def export_excel(
 
     if scope in ("all", "fleet"):
         ws = next_sheet("Парк техники")
-        ws.append(["Инв. №", "Наименование", "Тип", "Гос. номер", "Статус", "Объект", "Часы мес.", "Выручка, ₽", "Прибыль, ₽"])
+        fleet_headers = ["Инв. №", "Наименование", "Тип", "Гос. номер", "Статус", "Объект", "Часы мес.", "Выручка, ₽"]
+        if fields.get("canViewFinancialMargin"):
+            fleet_headers.append("Прибыль, ₽")
+        ws.append(fleet_headers)
         eqs = (await db.execute(select(Equipment).where(Equipment.branch_id == scoped))).scalars().all()
         for eq in eqs:
-            dto = serialize_equipment(eq)
-            ws.append([
+            fleet_row = [
                 eq.inventory_number,
                 eq.name,
                 eq.equipment_type.value,
@@ -138,15 +157,21 @@ async def export_excel(
                 eq.assigned_site or "",
                 float(eq.month_hours),
                 float(eq.revenue_month),
-                float(dto.operating_profit_month),
-            ])
+            ]
+            if fields.get("canViewFinancialMargin"):
+                fleet_row.append(float(serialize_equipment(eq).operating_profit_month))
+            ws.append(fleet_row)
 
     if scope in ("all", "shifts"):
         ws = next_sheet("Смены ЭСМ-7")
-        ws.append(["№ смены", "Дата", "Техника ID", "Машинист", "Объект", "Нач. м/ч", "Кон. м/ч", "Часы", "ГСМ, л", "ЗП, ₽", "Статус"])
+        shift_headers = ["№ смены", "Дата", "Техника ID", "Машинист", "Объект", "Нач. м/ч", "Кон. м/ч", "Часы", "ГСМ, л"]
+        if fields.get("canEditPayroll"):
+            shift_headers.append("ЗП, ₽")
+        shift_headers.append("Статус")
+        ws.append(shift_headers)
         shifts = (await db.execute(select(ShiftReport).where(ShiftReport.branch_id == scoped))).scalars().all()
         for s in shifts:
-            ws.append([
+            shift_row = [
                 s.shift_number,
                 s.doc_date.isoformat(),
                 s.equipment_id,
@@ -156,9 +181,11 @@ async def export_excel(
                 float(s.end_hours),
                 float(s.work_hours),
                 float(s.fuel_liters_added),
-                float(s.calculated_salary),
-                s.status.value,
-            ])
+            ]
+            if fields.get("canEditPayroll"):
+                shift_row.append(float(s.calculated_salary))
+            shift_row.append(s.status.value)
+            ws.append(shift_row)
 
     if scope in ("all", "orders"):
         ws = next_sheet("Заказы-наряды")
@@ -188,8 +215,8 @@ async def export_excel(
             ws.append([
                 d.id,
                 d.name,
-                d.phone,
-                d.card_last4 or "",
+                d.phone if fields.get("canViewDriverMaxPhones") else "",
+                (d.card_last4 or "") if fields.get("canEditPayroll") else "",
                 d.shift_roster.value,
                 "Да" if d.needs_replacement else "Нет",
                 days_str,
@@ -314,9 +341,12 @@ async def import_excel(
     try:
         if "Участок" in workbook and workbook["Участок"]["B1"].value != branch_id:
             raise HTTPException(422, "Книга выгружена для другого участка")
+        policy = await load_role_policy(db, current_user)
         counts = {}
         for title in IMPORT_SHEETS:
             if title in workbook:
+                page = {"Парк техники": "fleet", "Смены ЭСМ-7": "timesheets", "Заказы-наряды": "rentals"}[title]
+                enforce_page_permission(policy, page, "edit")
                 counts[title] = await merge_register(db, workbook, title, branch_id)
         if not any(counts.values()):
             raise HTTPException(422, "В книге нет строк техники, смен или заказов для обновления")

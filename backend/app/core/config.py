@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     local_llm_base_url: str = "http://127.0.0.1:11434/v1"
     local_llm_api_key: str = ""
     allow_local_network_probes: bool = False
+    onec_probe_urls: list[str] = Field(default_factory=list)
+    telemetry_probe_urls: list[str] = Field(default_factory=list)
     glonass_api_token: str = ""
     onec_api_secret: str = ""
 

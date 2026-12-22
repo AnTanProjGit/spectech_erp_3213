@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import enforce_branch_scope, get_current_user
+from app.core.security import enforce_branch_scope, get_current_user, require_permission
 from app.models.admin import User
 from app.models.branch import BranchDocumentFlow
 from app.models.crm import ClientCommunication, MaxCustomerBotConfig
@@ -109,7 +109,7 @@ async def create_order(
 @router.patch("/orders/{order_id}/toggle-act")
 async def toggle_order_act_signed(
     order_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="rentals", min_level="edit")),
     db: AsyncSession = Depends(get_db),
 ) -> ToggleOrderActResponse:
     order = (await db.execute(select(RentalOrder).where(RentalOrder.id == order_id))).scalar_one_or_none()

@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import enforce_branch_scope, get_current_user
+from app.core.security import enforce_branch_scope, get_current_user, require_permission
 from app.models.admin import User
 from app.models.branch import Branch, BranchDocumentFlow
 from app.models.crm import CRMDeal
@@ -248,7 +248,7 @@ async def close_deal_shift_endpoint(
 async def close_deal_volume_endpoint(
     deal_id: str,
     payload: CloseDealVolumeRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="crm", min_level="edit")),
     db: AsyncSession = Depends(get_db),
 ) -> CloseDealVolumeResponse:
     deal = (await db.execute(select(CRMDeal).where(CRMDeal.id == deal_id))).scalar_one_or_none()

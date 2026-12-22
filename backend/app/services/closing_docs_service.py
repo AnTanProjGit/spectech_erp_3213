@@ -83,6 +83,10 @@ async def sync_closing_doc_to_source_and_legal(
     # 1. Upsert forms.closing_documents
     existing = (await db.execute(select(ClosingDocument).where(ClosingDocument.id == record.id))).scalar_one_or_none()
     if existing:
+        if (existing.branch_id, existing.source_type, existing.source_id, existing.kind.value) != (
+            record.branch_id, record.source_type, record.source_id, record.kind.value
+        ):
+            raise HTTPException(409, "Нельзя менять участок, основание или вид существующего документа")
         existing.doc_number = record.number
         existing.doc_date = record.date
         existing.period_start = record.period_start

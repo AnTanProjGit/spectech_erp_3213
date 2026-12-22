@@ -11,7 +11,13 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import enforce_branch_scope, get_current_user
+from app.core.security import (
+    can_view_page,
+    enforce_branch_scope,
+    get_current_user,
+    load_role_policy,
+    require_permission,
+)
 from app.models.admin import RoleAccessPolicy, SystemAdminConfigModel, User
 from app.models.branch import Branch
 from app.models.crm import CRMDeal, ClientCommunication, DealConfirmation, MaxCustomerBotConfig
@@ -86,11 +92,14 @@ class MaxDispatchRequest(CamelModel):
     message: str
 
 
-@router.get("/chat/messages", response_model=List[ChatMessageResponse])
+@router.get(
+    "/chat/messages", response_model=List[ChatMessageResponse],
+    responses={403: {"description": "Чтение чата запрещено ролью или участком"}},
+)
 async def list_chat_messages(
     branch_id: Optional[str] = Query(default="all"),
     deal_id: Optional[str] = Query(default=None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="chat")),
     db: AsyncSession = Depends(get_db),
 ) -> List[ChatMessageResponse]:
     scoped = enforce_branch_scope(current_user, branch_id)
@@ -103,10 +112,13 @@ async def list_chat_messages(
     return [serialize_chat_message(r) for r in rows]
 
 
-@router.post("/chat/messages", response_model=ChatMessageResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/chat/messages", response_model=ChatMessageResponse, status_code=status.HTTP_201_CREATED,
+    responses={403: {"description": "Отправка сообщений запрещена ролью или участком"}},
+)
 async def post_chat_message(
     payload: ChatMessageCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="chat", min_level="edit")),
     db: AsyncSession = Depends(get_db),
 ) -> ChatMessageResponse:
     enforce_branch_scope(current_user, payload.branch_id)
@@ -205,10 +217,10 @@ async def download_file(
     })
 
 
-@router.post("/chat/confirm-work")
+@router.post("/chat/confirm-work", responses={403: {"description": "Подтверждение работ запрещено"}})
 async def confirm_work_in_chat(
     payload: ConfirmWorkRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="chat", min_level="edit", field="canApproveShifts")),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     enforce_branch_scope(current_user, payload.branch_id)
@@ -287,34 +299,52 @@ async def confirm_work_in_chat(
 @router.post("/chat/agent", response_model=ChatAgentQueryResponse)
 async def query_chat_agent(
     payload: ChatAgentQueryRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="chat")),
     db: AsyncSession = Depends(get_db),
 ) -> ChatAgentQueryResponse:
-    scoped = enforce_branch_scope(current_user, payload.branch_id) if payload.branch_id else None
+    scoped = enforce_branch_scope(current_user, payload.branch_id)
     if scoped and scoped != "all":
-        chats = (
-            await db.execute(select(ClientCommunication).where(ClientCommunication.branch_id == scoped))
-        ).scalars().all()
-        deals = (await db.execute(select(CRMDeal).where(CRMDeal.branch_id == scoped))).scalars().all()
-        orders = (await db.execute(select(RentalOrder).where(RentalOrder.branch_id == scoped))).scalars().all()
-        eqs = (await db.execute(select(Equipment).where(Equipment.branch_id == scoped))).scalars().all()
-        drivers, _ = await build_driver_profiles(db, scoped)
-        cdocs = (await db.execute(select(ClosingDocument).where(ClosingDocument.branch_id == scoped))).scalars().all()
-        shifts = (await db.execute(select(ShiftReport).where(ShiftReport.branch_id == scoped))).scalars().all()
-        legals = (await db.execute(select(Contract))).scalars().all()
-        kbs = (await db.execute(select(KnowledgeDocument))).scalars().all()
+        policy = await load_role_policy(db, current_user)
+        chats = (await db.scalars(
+            select(ClientCommunication)
+            .where(ClientCommunication.branch_id == scoped)
+            .order_by(ClientCommunication.created_at.desc(), ClientCommunication.id.desc())
+            .limit(40)
+        )).all()
+        crm_visible = can_view_page(policy, "crm")
+        orders_visible = can_view_page(policy, "rentals")
+        deals = (await db.scalars(select(CRMDeal).where(CRMDeal.branch_id == scoped))).all() if crm_visible else []
+        orders = (await db.scalars(select(RentalOrder).where(RentalOrder.branch_id == scoped))).all() if orders_visible else []
+        eqs = (await db.scalars(select(Equipment).where(Equipment.branch_id == scoped))).all() if can_view_page(policy, "fleet") else []
+        fields = (policy.fields or {}) if policy else {}
+        drivers = []
+        if can_view_page(policy, "fleet_manager") and fields.get("canViewDriverMaxPhones"):
+            drivers, _ = await build_driver_profiles(db, scoped)
+        document_sources = [source for source, visible in (("deal", crm_visible), ("order", orders_visible)) if visible]
+        cdocs = []
+        if document_sources:
+            cdocs = (await db.scalars(select(ClosingDocument).where(
+                ClosingDocument.branch_id == scoped, ClosingDocument.source_type.in_(document_sources),
+            ))).all()
+        shifts = (await db.scalars(select(ShiftReport).where(ShiftReport.branch_id == scoped))).all() if can_view_page(policy, "timesheets") else []
+        legals = (await db.scalars(select(Contract))).all() if can_view_page(policy, "contracts") else []
+        kbs = (await db.scalars(select(KnowledgeDocument))).all() if can_view_page(policy, "knowledge") else []
         eq_map = {e.id: e.name for e in eqs}
         context_payload = {
             "activeScope": payload.branch_name,
-            "chatMessages": [serialize_chat_message(c).model_dump(by_alias=True) for c in chats[-40:]],
+            "chatMessages": [serialize_chat_message(c).model_dump(by_alias=True) for c in reversed(chats)],
             "knowledgeBase": [serialize_knowledge_doc(k).model_dump(by_alias=True) for k in kbs[:25]],
             "crmDeals": [serialize_deal(d).model_dump(by_alias=True) for d in deals[:35]],
             "rentalOrders": [serialize_order(o, eq_map.get(o.equipment_id)).model_dump(by_alias=True) for o in orders[:35]],
-            "fleetUnits": [serialize_equipment(e).model_dump(by_alias=True) for e in eqs[:40]],
+            "fleetUnits": [serialize_equipment(e).model_dump(by_alias=True, exclude={
+                "operating_profit_month", "margin_percent",
+            } if not fields.get("canViewFinancialMargin") else set()) for e in eqs[:40]],
             "drivers": [dr.model_dump(by_alias=True) for dr in drivers[:40]],
             "legalDocuments": [serialize_legal_doc(l).model_dump(by_alias=True) for l in legals[:25]],
             "closingDocs": [serialize_closing_doc(cd).model_dump(by_alias=True) for cd in cdocs[:30]],
-            "shiftReports": [serialize_shift(sh, eq_map.get(sh.equipment_id, "")).model_dump(by_alias=True) for sh in shifts[:25]],
+            "shiftReports": [serialize_shift(sh, eq_map.get(sh.equipment_id, "")).model_dump(by_alias=True, exclude={
+                "driver_phone", "card_last4",
+            } if not fields.get("canViewDriverMaxPhones") else set()) for sh in shifts[:25]],
         }
     else:
         context_payload = {

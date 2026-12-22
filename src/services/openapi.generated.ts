@@ -7672,6 +7672,13 @@ export interface operations {
                     };
                 };
             };
+            /** @description Подтверждение работ запрещено */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -7703,6 +7710,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ChatMessageResponse"][];
                 };
+            };
+            /** @description Чтение чата запрещено ролью или участком */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -7736,6 +7750,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ChatMessageResponse"];
                 };
+            };
+            /** @description Отправка сообщений запрещена ролью или участком */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -9660,6 +9681,20 @@ export interface operations {
                     };
                 };
             };
+            /** @description Требуется авторизация */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Нет прав на диагностику 1С */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
             /** @description Validation Error */
             422: {
                 headers: {
@@ -11120,6 +11155,27 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TelemetryConnectionTestResponse"];
                 };
+            };
+            /** @description Адрес диагностики запрещён */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Требуется авторизация */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Нет прав на диагностику телематики */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

@@ -1,10 +1,7 @@
-import ipaddress
 import uuid
 from datetime import date, datetime, timezone
 from typing import Optional
-from urllib.parse import urlparse
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,6 +20,7 @@ from app.schemas.admin_legal import (
     TelemetrySensorsAdminSettings,
 )
 from app.schemas.base import CamelModel
+from app.services.connection_probe import ProbeTargetNotAllowed, probe_http_status
 
 router = APIRouter(prefix="/telemetry", tags=["GLONASS, DUT & CAN Telemetry"])
 
@@ -36,30 +34,6 @@ class TelemetryWebhookPacket(CamelModel):
     dut_fuel_drained_l: float = 0.0
     idle_engine_minutes: int = 0
     geofence_violations: int = 0
-
-
-def _is_safe_telemetry_url(raw_url: str) -> bool:
-    try:
-        parsed = urlparse(raw_url.strip())
-    except Exception:
-        return False
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        return False
-    host = parsed.hostname.lower()
-    if host in {"0.0.0.0", "metadata.google.internal", "169.254.169.254"}:
-        return False
-    allow_lan = get_settings().allow_local_network_probes
-    if host in {"localhost", "127.0.0.1", "::1"} and not allow_lan:
-        return False
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-            return False
-        if (ip.is_loopback or ip.is_private) and not allow_lan:
-            return False
-    except ValueError:
-        pass
-    return True
 
 
 @router.get("/settings", response_model=TelemetrySensorsAdminSettings)
@@ -88,34 +62,37 @@ async def update_telemetry_settings(
     return payload
 
 
-@router.post("/test-connection", response_model=TelemetryConnectionTestResponse)
+@router.post("/test-connection", response_model=TelemetryConnectionTestResponse, responses={
+    400: {"description": "Адрес диагностики запрещён"},
+    401: {"description": "Требуется авторизация"},
+    403: {"description": "Нет прав на диагностику телематики"},
+})
 async def test_telemetry_connection(
     payload: TelemetryConnectionTestRequest,
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_roles(SystemRoleEnum.admin)),
 ) -> TelemetryConnectionTestResponse:
     checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-    if not _is_safe_telemetry_url(payload.endpoint_url):
+    settings = get_settings()
+    try:
+        status = await probe_http_status(
+            payload.endpoint_url, settings.telemetry_probe_urls, allow_local=settings.allow_local_network_probes,
+        )
+    except ProbeTargetNotAllowed as exc:
         raise HTTPException(
             status_code=400,
-            detail="Укажите корректный внешний URL шлюза телематики ГЛОНАСС (https://... или http://...).",
-        )
-    try:
-        async with httpx.AsyncClient(timeout=2.5) as client:
-            probe = await client.head(payload.endpoint_url)
-        return TelemetryConnectionTestResponse(
-            connected=probe.is_success,
-            checked_at=checked_at,
-            message=(
-                f"Сервер ГЛОНАСС ({payload.provider.value}, {payload.protocol.value}, порт {payload.server_port}) "
-                f"ответил HTTP {probe.status_code}. Интервал опроса: {payload.poll_interval_sec} сек."
-            ),
-        )
-    except httpx.RequestError:
+            detail="Адрес диагностики телематики отсутствует в списке разрешённых или запрещён сетевой политикой.",
+        ) from exc
+    if status is None:
         return TelemetryConnectionTestResponse(
             connected=False,
             checked_at=checked_at,
             message="Шлюз телематики недоступен из сети сервера.",
         )
+    return TelemetryConnectionTestResponse(
+        connected=200 <= status < 300,
+        checked_at=checked_at,
+        message=f"Шлюз вернул HTTP {status}. Проверка протокола датчиков выполняется отдельно.",
+    )
 
 
 @router.put("/bindings/{equipment_id}", response_model=TelemetryEquipmentBinding)
