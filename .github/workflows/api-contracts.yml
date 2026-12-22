@@ -61,7 +61,7 @@ jobs:
       - name: Build MVP image
         shell: bash
         run: |
-          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}-mvp"
           echo "MVP_APP_IMAGE=${image}:${GITHUB_SHA}" >> "$GITHUB_ENV"
           docker build \
             --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
@@ -77,6 +77,14 @@ jobs:
           asset="$(curl --fail --silent http://127.0.0.1:8080/ | sed -n 's/.*src="\(\/assets\/[^"]*\.js\)".*/\1/p')"
           test -n "$asset"
           curl --fail --silent --output /dev/null "http://127.0.0.1:8080$asset"
+      - name: Export the verified image
+        shell: bash
+        run: docker save "$MVP_APP_IMAGE" | gzip -1 > spectech-erp-mvp.tar.gz
+      - uses: actions/upload-artifact@v6
+        with:
+          name: spectech-erp-mvp
+          path: spectech-erp-mvp.tar.gz
+          compression-level: 0
       - name: Publish commit image to GHCR
         shell: bash
         env:
