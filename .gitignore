@@ -1,4 +1,5 @@
 node_modules/
+/openapi.json
 build/
 dist/
 backend/ocr_models/

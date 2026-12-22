@@ -941,7 +941,6 @@ export default function App() {
           ...(meter?.startEntered === false ? {} : { startHours: shiftWithBranch.startHours }),
           ...(meter?.stopEntered === false ? {} : { endHours: shiftWithBranch.endHours }),
           ocrReadingIds: meter?.ocrReadingIds,
-          workHours: shiftWithBranch.workHours,
           downtimeHours: shiftWithBranch.downtimeHours ?? 0,
           downtimeReason: shiftWithBranch.downtimeReason,
           mileageKm: shiftWithBranch.mileageKm,
@@ -1873,6 +1872,7 @@ export default function App() {
       'Сохранение закрывающего документа',
       fastApiClient.saveClosingDoc({
         ...doc,
+        printedCount: doc.printedCount ?? 0,
         savedToBase: true
       })
     );

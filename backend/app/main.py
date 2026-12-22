@@ -1,9 +1,11 @@
 from contextlib import asynccontextmanager
+from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -38,20 +40,27 @@ app.add_middleware(
 app.include_router(api_v1_router)
 
 
+class HealthResponse(BaseModel):
+    status: Literal["ok", "degraded"]
+    service: str
+    version: str
+    database: Literal["connected", "unreachable"]
+
+
 @app.get("/api/v1/health", tags=["Health"])
-async def health_check(db: AsyncSession = Depends(get_db)) -> dict:
+async def health_check(db: AsyncSession = Depends(get_db)) -> HealthResponse:
     db_ok = False
     try:
         res = await db.execute(text("SELECT 1"))
         db_ok = res.scalar_one() == 1
     except Exception:
         db_ok = False
-    return {
-        "status": "ok" if db_ok else "degraded",
-        "service": settings.app_name,
-        "version": settings.app_version,
-        "database": "connected" if db_ok else "unreachable",
-    }
+    return HealthResponse(
+        status="ok" if db_ok else "degraded",
+        service=settings.app_name,
+        version=settings.app_version,
+        database="connected" if db_ok else "unreachable",
+    )
 
 
 dist_root = settings.dist_path

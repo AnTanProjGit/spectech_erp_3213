@@ -29,6 +29,8 @@ from app.schemas.crm_erp import (
     CRMDealStagePatch,
     CRMDealUpdate,
     CloseDealShiftRequest,
+    CloseDealShiftResponse,
+    CloseDealVolumeResponse,
     ClosingDocumentRecord,
 )
 from app.services.attachments import resolve_attachment
@@ -48,13 +50,23 @@ class CloseDealVolumeRequest(CamelModel):
     volume_hours: float
 
 
+class DealKanbanResponse(CamelModel):
+    deals: list[CRMDealResponse]
+    active_count: int
+
+
+class ArchiveExpiredDealsResponse(CamelModel):
+    archived_count: int
+    reverted_to_active_count: int
+
+
 @router.get("/deals/kanban")
 async def get_kanban_deals(
     branch_id: Optional[str] = Query(default="all"),
     include_archived: bool = Query(default=False),
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> DealKanbanResponse:
     await apply_deal_retention_48h(db)
     scoped = enforce_branch_scope(current_user, branch_id)
     stmt = select(CRMDeal).order_by(CRMDeal.updated_at.desc())
@@ -63,9 +75,9 @@ async def get_kanban_deals(
     if not include_archived:
         stmt = stmt.where(CRMDeal.archived_at.is_(None))
     deals = (await db.execute(stmt)).scalars().all()
-    dtos = [serialize_deal(d).model_dump(by_alias=True) for d in deals]
+    dtos = [serialize_deal(d) for d in deals]
     active_count = sum(1 for d in deals if d.stage == CRMStageEnum.active)
-    return {"deals": dtos, "activeCount": active_count}
+    return DealKanbanResponse(deals=dtos, active_count=active_count)
 
 
 @router.post("/deals", response_model=CRMDealResponse, status_code=status.HTTP_201_CREATED)
@@ -223,17 +235,13 @@ async def close_deal_shift_endpoint(
     payload: CloseDealShiftRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> CloseDealShiftResponse:
     deal = (await db.execute(select(CRMDeal).where(CRMDeal.id == deal_id))).scalar_one_or_none()
     if not deal:
         raise HTTPException(status_code=404, detail="Сделка CRM не найдена")
     enforce_branch_scope(current_user, deal.branch_id)
     deal_dto, shift_log_dto, chat_dto = await close_deal_shift(db, deal_id, payload, current_user.full_name)
-    return {
-        "deal": deal_dto.model_dump(by_alias=True),
-        "shiftLog": shift_log_dto.model_dump(by_alias=True),
-        "chatMessage": chat_dto.model_dump(by_alias=True),
-    }
+    return CloseDealShiftResponse(deal=deal_dto, shift_log=shift_log_dto, chat_message=chat_dto)
 
 
 @router.post("/deals/{deal_id}/close-volume", status_code=status.HTTP_201_CREATED)
@@ -242,7 +250,7 @@ async def close_deal_volume_endpoint(
     payload: CloseDealVolumeRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> CloseDealVolumeResponse:
     deal = (await db.execute(select(CRMDeal).where(CRMDeal.id == deal_id))).scalar_one_or_none()
     if not deal:
         raise HTTPException(status_code=404, detail="Сделка CRM не найдена")
@@ -322,19 +330,15 @@ async def close_deal_volume_endpoint(
     )
     await db.commit()
     await db.refresh(deal)
-    return {
-        "deal": serialize_deal(deal).model_dump(by_alias=True),
-        "act": saved_act.model_dump(by_alias=True),
-        "ks2": saved_ks2.model_dump(by_alias=True),
-        "ks3": saved_ks3.model_dump(by_alias=True),
-        "notification": notif.model_dump(by_alias=True) if notif else None,
-    }
+    return CloseDealVolumeResponse(
+        deal=serialize_deal(deal), act=saved_act, ks2=saved_ks2, ks3=saved_ks3, notification=notif
+    )
 
 
 @router.post("/deals/archive-expired")
 async def archive_expired_deals(
     _user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> ArchiveExpiredDealsResponse:
     archived_count, reverted_count = await apply_deal_retention_48h(db)
-    return {"archivedCount": archived_count, "revertedToActiveCount": reverted_count}
+    return ArchiveExpiredDealsResponse(archived_count=archived_count, reverted_to_active_count=reverted_count)

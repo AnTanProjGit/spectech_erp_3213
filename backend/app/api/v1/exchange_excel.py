@@ -26,9 +26,20 @@ from app.services.analytics_service import build_consolidated_summary, serialize
 from app.services.serializers import build_driver_profiles
 
 router = APIRouter(prefix="/exchange/excel", tags=["Excel (.xlsx) Exchange"])
+XLSX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
-@router.get("/export")
+@router.get(
+    "/export",
+    response_class=Response,
+    responses={
+        200: {"content": {XLSX_MEDIA_TYPE: {"schema": {"type": "string", "format": "binary"}}}},
+        400: {"description": "Не указан участок"},
+        401: {"description": "Требуется авторизация"},
+        403: {"description": "Выгрузка не разрешена"},
+        404: {"description": "Участок не найден"},
+    },
+)
 async def export_excel(
     scope: Literal["all", "fleet", "shifts", "orders", "branches_summary", "timesheet_t13"] = Query(default="all"),
     branch_id: Optional[str] = Query(default=None),
@@ -89,7 +100,7 @@ async def export_excel(
         wb.save(buf)
         return Response(
             content=buf.getvalue(),
-            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            media_type=XLSX_MEDIA_TYPE,
             headers={"Content-Disposition": 'attachment; filename="branches_summary.xlsx"'},
         )
 
@@ -191,7 +202,7 @@ async def export_excel(
     wb.save(buf)
     return Response(
         content=buf.getvalue(),
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        media_type=XLSX_MEDIA_TYPE,
         headers={"Content-Disposition": f'attachment; filename="exchange_{scoped}_{scope}.xlsx"'},
     )
 
@@ -266,6 +277,7 @@ async def merge_register(db: AsyncSession, workbook, title: str, branch_id: str)
 
 @router.post("/import", response_model=ExcelImportResult, responses={
     400: {"description": "Не выбран конкретный участок"},
+    401: {"description": "Требуется авторизация"},
     403: {"description": "Импорт не разрешён"},
     404: {"description": "Участок не найден"},
     409: {"description": "Режим массовой замены отключён"},

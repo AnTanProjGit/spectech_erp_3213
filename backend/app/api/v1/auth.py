@@ -118,11 +118,16 @@ async def refresh_tokens(payload: RefreshRequest, db: AsyncSession = Depends(get
     )
 
 
+class CurrentUserResponse(CamelModel):
+    user: UserBrief
+    policy: RoleAccessPolicySchema | None
+
+
 @router.get("/me")
 async def get_me(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> CurrentUserResponse:
     policy_row = (
         await db.execute(select(RoleAccessPolicy).where(RoleAccessPolicy.role_code == current_user.role))
     ).scalar_one_or_none()
@@ -134,17 +139,17 @@ async def get_me(
             description=policy_row.description,
             pages=policy_row.pages or {},
             fields=RoleAccessFieldsPolicy.model_validate(policy_row.fields or {}),
-        ).model_dump(by_alias=True)
-    return {
-        "user": UserBrief(
+        )
+    return CurrentUserResponse(
+        user=UserBrief(
             id=str(current_user.id),
             email=current_user.email,
             full_name=current_user.full_name,
             role=SystemRoleId(current_user.role.value),
             branch_id=current_user.branch_id,
-        ).model_dump(by_alias=True),
-        "policy": policy_dto,
-    }
+        ),
+        policy=policy_dto,
+    )
 
 
 @router.post("/register", response_model=UserBrief, status_code=status.HTTP_201_CREATED)
@@ -177,17 +182,19 @@ async def register_user(
     )
 
 
+class BootstrapStatusResponse(CamelModel):
+    bootstrap_enabled: bool
+    users_count: int
+
+
 @router.get("/bootstrap-status")
-async def get_bootstrap_status(db: AsyncSession = Depends(get_db)) -> dict:
+async def get_bootstrap_status(db: AsyncSession = Depends(get_db)) -> BootstrapStatusResponse:
     settings = get_settings()
     if settings.app_env == "production":
-        return {"bootstrapEnabled": False, "usersCount": 0}
+        return BootstrapStatusResponse(bootstrap_enabled=False, users_count=0)
     expected_token = settings.bootstrap_setup_token.strip()
     users_count = await db.scalar(select(func.count(User.id))) or 0
-    return {
-        "bootstrapEnabled": bool(expected_token),
-        "usersCount": int(users_count),
-    }
+    return BootstrapStatusResponse(bootstrap_enabled=bool(expected_token), users_count=int(users_count))
 
 
 @router.post("/bootstrap-password")

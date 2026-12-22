@@ -24,10 +24,14 @@ from app.models.fleet import Equipment
 from app.models.forms import ClosingDocument, WorkActItem
 from app.schemas.crm_erp import (
     CloseVolumeRequest,
+    CloseVolumeResponse,
     ClosingDocumentRecord,
     IssueInvoiceRequest,
+    IssueInvoiceResponse,
+    SaveClosingDocumentResponse,
     StatusNotificationItem,
     UpdateInvoiceStatusRequest,
+    UpdateInvoiceStatusResponse,
 )
 from app.schemas.maintenance_subrent import WorkActItemResponse, WorkActItemUpsert
 from app.services.closing_docs_service import (
@@ -99,16 +103,13 @@ async def save_closing_doc(
     payload: ClosingDocumentRecord,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> SaveClosingDocumentResponse:
     enforce_branch_scope(current_user, payload.branch_id)
     doc_out, notif_out = await sync_closing_doc_to_source_and_legal(
         db, payload, current_user.full_name, current_user.role, NotificationCategoryEnum.act_ks2
     )
     await db.commit()
-    return {
-        "document": doc_out.model_dump(by_alias=True),
-        "notification": notif_out.model_dump(by_alias=True) if notif_out else None,
-    }
+    return SaveClosingDocumentResponse(document=doc_out, notification=notif_out)
 
 
 @router.post("/close-volume", status_code=status.HTTP_201_CREATED)
@@ -116,7 +117,7 @@ async def close_volume_endpoint(
     payload: CloseVolumeRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> CloseVolumeResponse:
     meta = await _load_source_meta(db, payload.source_type, payload.source_id)
     enforce_branch_scope(current_user, meta["branch_id"])
 
@@ -179,12 +180,7 @@ async def close_volume_endpoint(
         )
 
     await db.commit()
-    return {
-        "act": act_out.model_dump(by_alias=True),
-        "ks2": ks2_out.model_dump(by_alias=True),
-        "ks3": ks3_out.model_dump(by_alias=True) if ks3_out else None,
-        "notification": notif.model_dump(by_alias=True) if notif else None,
-    }
+    return CloseVolumeResponse(act=act_out, ks2=ks2_out, ks3=ks3_out, notification=notif)
 
 
 @router.get("/{doc_id}/render")
@@ -242,7 +238,7 @@ async def issue_invoice(
     payload: IssueInvoiceRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> IssueInvoiceResponse:
     meta = await _load_source_meta(db, payload.source_type, payload.source_id)
     enforce_branch_scope(current_user, meta["branch_id"])
 
@@ -279,10 +275,7 @@ async def issue_invoice(
         db, inv_rec, current_user.full_name, current_user.role, NotificationCategoryEnum.invoice
     )
     await db.commit()
-    return {
-        "invoice": inv_out.model_dump(by_alias=True),
-        "notification": notif.model_dump(by_alias=True) if notif else None,
-    }
+    return IssueInvoiceResponse(invoice=inv_out, notification=notif)
 
 
 @router.patch("/invoices/{source_type}/{source_id}/status")
@@ -292,7 +285,7 @@ async def update_invoice_status(
     payload: UpdateInvoiceStatusRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> UpdateInvoiceStatusResponse:
     inv_enum = InvoiceStatusEnum(payload.invoice_status.value)
     now = datetime.now(timezone.utc)
 
@@ -384,14 +377,14 @@ async def update_invoice_status(
         )
 
     await db.commit()
-    return {
-        "sourceType": source_type,
-        "sourceId": source_id,
-        "invoiceStatus": inv_enum.value,
-        "paidAmount": float(payload.paid_amount_rub),
-        "debtAmount": float(debt),
-        "notification": notif_out.model_dump(by_alias=True) if notif_out else None,
-    }
+    return UpdateInvoiceStatusResponse(
+        source_type=source_type,
+        source_id=source_id,
+        invoice_status=payload.invoice_status,
+        paid_amount=payload.paid_amount_rub,
+        debt_amount=float(debt),
+        notification=notif_out,
+    )
 
 
 @router.get("/{doc_id}/items", response_model=List[WorkActItemResponse])
