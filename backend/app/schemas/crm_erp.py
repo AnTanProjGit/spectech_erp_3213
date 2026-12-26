@@ -1,5 +1,5 @@
 from datetime import date, datetime
-from typing import Dict, List, Literal, Optional
+from typing import Annotated, Dict, List, Literal, Optional
 
 from pydantic import Field
 
@@ -286,6 +286,50 @@ class StatusNotificationItem(CamelModel):
     entity_label: str
     channels: List[str]
     read: bool = False
+
+
+class SaveClosingDocumentResponse(CamelModel):
+    document: ClosingDocumentRecord
+    notification: StatusNotificationItem | None
+
+
+class CloseDealShiftResponse(CamelModel):
+    deal: CRMDealResponse
+    shift_log: DealShiftLog
+    chat_message: ChatMessageResponse
+
+
+class CloseVolumeResponse(CamelModel):
+    act: ClosingDocumentRecord
+    ks2: ClosingDocumentRecord
+    ks3: ClosingDocumentRecord | None
+    notification: StatusNotificationItem | None
+
+
+class CloseDealVolumeResponse(CloseVolumeResponse):
+    deal: CRMDealResponse
+    ks3: ClosingDocumentRecord
+
+
+class ToggleOrderActResponse(CamelModel):
+    id: str
+    act_signed: bool
+    signed_at: Annotated[str, Field(json_schema_extra={"format": "date-time"})] | None
+    notification: StatusNotificationItem | None
+
+
+class IssueInvoiceResponse(CamelModel):
+    invoice: ClosingDocumentRecord
+    notification: StatusNotificationItem | None
+
+
+class UpdateInvoiceStatusResponse(CamelModel):
+    source_type: Literal["order", "deal"]
+    source_id: str
+    invoice_status: InvoiceStatus
+    paid_amount: float
+    debt_amount: float
+    notification: StatusNotificationItem | None
 
 
 class BranchPeriodFinancials(CamelModel):

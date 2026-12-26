@@ -51,13 +51,16 @@ class DriverTimesheetUpdateRequest(CamelModel):
     days: Dict[str, TimesheetDayCode]
 
 
-class DriverReplacementRecord(CamelModel):
-    equipment_id: str
+class DriverReplacementRequest(CamelModel):
     driver_id: str
+    reason: Optional[str] = None
+
+
+class DriverReplacementRecord(DriverReplacementRequest):
+    equipment_id: str
     driver_name: str
     driver_phone: str
     set_by_role: Literal["fleet_manager", "director_admin"]
-    reason: Optional[str] = None
     updated_at: Optional[datetime] = None
 
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import os
 import sys
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -26,6 +27,7 @@ PROJECT_ROOT = BACKEND_ROOT.parent
 SCHEMA_FILE = PROJECT_ROOT / "db" / "schema.sql"
 MIGRATION_FILE = PROJECT_ROOT / "db" / "data_migration.sql"
 OCR_STORAGE_FILE = PROJECT_ROOT / "db" / "ocr_storage.sql"
+ATTACHMENT_STORAGE_FILE = PROJECT_ROOT / "db" / "attachment_storage.sql"
 PLACEHOLDER_HASH = "$2b$12$e80yq9k4k4GqVnN5L7uNqeO6W9Jb8F9l.Nn7S1x1Z6e9w8f0d7e6u"
 
 sys.path.insert(0, str(BACKEND_ROOT))
@@ -105,6 +107,7 @@ def ensure_schema_and_data(cfg: dict[str, object]) -> bool:
             row = cur.fetchone()
             if row and row[0] is not None:
                 cur.execute(OCR_STORAGE_FILE.read_text(encoding="utf-8"))
+                cur.execute(ATTACHMENT_STORAGE_FILE.read_text(encoding="utf-8"))
                 return False
 
             print(f"[DB] Применяю схему: {SCHEMA_FILE.name} ...")
@@ -112,6 +115,7 @@ def ensure_schema_and_data(cfg: dict[str, object]) -> bool:
             print(f"[DB] Применяю миграцию данных: {MIGRATION_FILE.name} ...")
             cur.execute(MIGRATION_FILE.read_text(encoding="utf-8"))
             cur.execute(OCR_STORAGE_FILE.read_text(encoding="utf-8"))
+            cur.execute(ATTACHMENT_STORAGE_FILE.read_text(encoding="utf-8"))
             print("[DB] Схема (12 схем, 56 таблиц) и данные успешно загружены.")
             return True
 
@@ -168,6 +172,30 @@ def check_placeholder_passwords(cfg: dict[str, object]) -> int:
             return int(row[0]) if row else 0
 
 
+def initialize_demo_admin(cfg: dict[str, object], email: str) -> None:
+    with psycopg.connect(**cfg) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT hashed_password FROM meta.users WHERE email = %s AND role = 'admin' AND is_active FOR UPDATE",
+                (email,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise ValueError("Не найдена активная учётная запись администратора MVP.")
+            if row[0] != PLACEHOLDER_HASH:
+                return
+
+            password = os.environ.get("MVP_ADMIN_PASSWORD", "")
+            if not password:
+                raise ValueError("Для первого запуска задайте MVP_ADMIN_PASSWORD.")
+            password_bytes = password.encode("utf-8")
+            if len(password) < 16 or len(password_bytes) > 72:
+                raise ValueError("MVP_ADMIN_PASSWORD должен содержать от 16 символов до 72 байт UTF-8.")
+            hashed = bcrypt.hashpw(password_bytes, bcrypt.gensalt(rounds=12)).decode("utf-8")
+            cur.execute("UPDATE meta.users SET hashed_password = %s WHERE email = %s", (hashed, email))
+            print("[AUTH] Установлен начальный пароль администратора MVP.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="Создание и инициализация PostgreSQL 17 БД для SpecialTech AI ERP"
@@ -176,6 +204,16 @@ def main() -> int:
         "--if-missing",
         action="store_true",
         help="Создать БД и загрузить таблицы только если они отсутствуют",
+    )
+    parser.add_argument(
+        "--existing-database",
+        action="store_true",
+        help="Инициализировать схему в уже созданной базе без подключения к служебной базе postgres",
+    )
+    parser.add_argument(
+        "--initialize-demo-admin",
+        action="store_true",
+        help="Использовать MVP_ADMIN_PASSWORD для администратора с паролем-заглушкой",
     )
     parser.add_argument(
         "--set-password",
@@ -202,11 +240,13 @@ def main() -> int:
         return 2
 
     try:
-        created_db = ensure_database_exists(cfg)
+        created_db = False if args.existing_database else ensure_database_exists(cfg)
         loaded_schema = ensure_schema_and_data(cfg)
         if not created_db and not loaded_schema and not args.if_missing:
             print(f"[DB] База '{cfg['dbname']}' и таблицы уже существуют — ничего не перезаписано.")
 
+        if args.initialize_demo_admin:
+            initialize_demo_admin(cfg, args.email)
         if args.set_password:
             set_user_password(cfg, args.email, args.all_users)
         else:

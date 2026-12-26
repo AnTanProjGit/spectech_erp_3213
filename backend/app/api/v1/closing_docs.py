@@ -10,7 +10,13 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import enforce_branch_scope, get_current_user
+from app.core.security import (
+    can_view_page,
+    enforce_branch_scope,
+    enforce_page_permission,
+    get_current_user,
+    load_role_policy,
+)
 from app.models.admin import User
 from app.models.crm import CRMDeal, ClientCommunication, MaxCustomerBotConfig
 from app.models.enums import (
@@ -24,10 +30,14 @@ from app.models.fleet import Equipment
 from app.models.forms import ClosingDocument, WorkActItem
 from app.schemas.crm_erp import (
     CloseVolumeRequest,
+    CloseVolumeResponse,
     ClosingDocumentRecord,
     IssueInvoiceRequest,
+    IssueInvoiceResponse,
+    SaveClosingDocumentResponse,
     StatusNotificationItem,
     UpdateInvoiceStatusRequest,
+    UpdateInvoiceStatusResponse,
 )
 from app.schemas.maintenance_subrent import WorkActItemResponse, WorkActItemUpsert
 from app.services.closing_docs_service import (
@@ -37,6 +47,11 @@ from app.services.closing_docs_service import (
 )
 
 router = APIRouter(prefix="/closing-docs", tags=["Closing Documents (Act, KS-2, KS-3, Invoice)"])
+
+
+async def require_document_access(db: AsyncSession, user: User, source_type: str, level: str) -> None:
+    policy = await load_role_policy(db, user)
+    enforce_page_permission(policy, "crm" if source_type == "deal" else "rentals", level)
 
 
 async def _load_source_meta(db: AsyncSession, source_type: str, source_id: str) -> dict:
@@ -81,7 +96,16 @@ async def list_closing_docs(
     db: AsyncSession = Depends(get_db),
 ) -> List[ClosingDocumentRecord]:
     scoped = enforce_branch_scope(current_user, branch_id)
+    allowed_sources = []
+    policy = await load_role_policy(db, current_user)
+    if can_view_page(policy, "crm"):
+        allowed_sources.append("deal")
+    if can_view_page(policy, "rentals"):
+        allowed_sources.append("order")
+    if not allowed_sources:
+        raise HTTPException(403, "Нет доступа к закрывающим документам")
     stmt = select(ClosingDocument).order_by(ClosingDocument.doc_date.desc())
+    stmt = stmt.where(ClosingDocument.source_type.in_(allowed_sources))
     if scoped and scoped != "all":
         stmt = stmt.where(ClosingDocument.branch_id == scoped)
     if source_type:
@@ -99,16 +123,18 @@ async def save_closing_doc(
     payload: ClosingDocumentRecord,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> SaveClosingDocumentResponse:
     enforce_branch_scope(current_user, payload.branch_id)
+    await require_document_access(db, current_user, payload.source_type, "edit")
+    meta = await _load_source_meta(db, payload.source_type, payload.source_id)
+    enforce_branch_scope(current_user, meta["branch_id"])
+    if meta["branch_id"] != payload.branch_id:
+        raise HTTPException(422, "Участок документа должен совпадать с участком основания")
     doc_out, notif_out = await sync_closing_doc_to_source_and_legal(
         db, payload, current_user.full_name, current_user.role, NotificationCategoryEnum.act_ks2
     )
     await db.commit()
-    return {
-        "document": doc_out.model_dump(by_alias=True),
-        "notification": notif_out.model_dump(by_alias=True) if notif_out else None,
-    }
+    return SaveClosingDocumentResponse(document=doc_out, notification=notif_out)
 
 
 @router.post("/close-volume", status_code=status.HTTP_201_CREATED)
@@ -116,7 +142,8 @@ async def close_volume_endpoint(
     payload: CloseVolumeRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> CloseVolumeResponse:
+    await require_document_access(db, current_user, payload.source_type, "edit")
     meta = await _load_source_meta(db, payload.source_type, payload.source_id)
     enforce_branch_scope(current_user, meta["branch_id"])
 
@@ -179,12 +206,7 @@ async def close_volume_endpoint(
         )
 
     await db.commit()
-    return {
-        "act": act_out.model_dump(by_alias=True),
-        "ks2": ks2_out.model_dump(by_alias=True),
-        "ks3": ks3_out.model_dump(by_alias=True) if ks3_out else None,
-        "notification": notif.model_dump(by_alias=True) if notif else None,
-    }
+    return CloseVolumeResponse(act=act_out, ks2=ks2_out, ks3=ks3_out, notification=notif)
 
 
 @router.get("/{doc_id}/render")
@@ -198,6 +220,7 @@ async def render_closing_document(
     if not doc:
         raise HTTPException(status_code=404, detail="Закрывающий документ не найден")
     enforce_branch_scope(current_user, doc.branch_id)
+    await require_document_access(db, current_user, doc.source_type, "view")
     doc.printed_count += 1
     await db.commit()
 
@@ -242,7 +265,8 @@ async def issue_invoice(
     payload: IssueInvoiceRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> IssueInvoiceResponse:
+    await require_document_access(db, current_user, payload.source_type, "edit")
     meta = await _load_source_meta(db, payload.source_type, payload.source_id)
     enforce_branch_scope(current_user, meta["branch_id"])
 
@@ -279,10 +303,7 @@ async def issue_invoice(
         db, inv_rec, current_user.full_name, current_user.role, NotificationCategoryEnum.invoice
     )
     await db.commit()
-    return {
-        "invoice": inv_out.model_dump(by_alias=True),
-        "notification": notif.model_dump(by_alias=True) if notif else None,
-    }
+    return IssueInvoiceResponse(invoice=inv_out, notification=notif)
 
 
 @router.patch("/invoices/{source_type}/{source_id}/status")
@@ -292,7 +313,8 @@ async def update_invoice_status(
     payload: UpdateInvoiceStatusRequest,
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> UpdateInvoiceStatusResponse:
+    await require_document_access(db, current_user, source_type, "edit")
     inv_enum = InvoiceStatusEnum(payload.invoice_status.value)
     now = datetime.now(timezone.utc)
 
@@ -384,14 +406,14 @@ async def update_invoice_status(
         )
 
     await db.commit()
-    return {
-        "sourceType": source_type,
-        "sourceId": source_id,
-        "invoiceStatus": inv_enum.value,
-        "paidAmount": float(payload.paid_amount_rub),
-        "debtAmount": float(debt),
-        "notification": notif_out.model_dump(by_alias=True) if notif_out else None,
-    }
+    return UpdateInvoiceStatusResponse(
+        source_type=source_type,
+        source_id=source_id,
+        invoice_status=payload.invoice_status,
+        paid_amount=payload.paid_amount_rub,
+        debt_amount=float(debt),
+        notification=notif_out,
+    )
 
 
 @router.get("/{doc_id}/items", response_model=List[WorkActItemResponse])
@@ -404,6 +426,7 @@ async def list_work_act_items(
     if not doc:
         raise HTTPException(status_code=404, detail="Закрывающий документ не найден")
     enforce_branch_scope(current_user, doc.branch_id)
+    await require_document_access(db, current_user, doc.source_type, "view")
     rows = (
         await db.execute(select(WorkActItem).where(WorkActItem.closing_document_id == doc_id))
     ).scalars().all()
@@ -434,6 +457,7 @@ async def replace_work_act_items(
     if not doc:
         raise HTTPException(status_code=404, detail="Закрывающий документ не найден")
     enforce_branch_scope(current_user, doc.branch_id)
+    await require_document_access(db, current_user, doc.source_type, "edit")
 
     eq_ids = [item.equipment_id for item in items if item.equipment_id]
     if eq_ids:

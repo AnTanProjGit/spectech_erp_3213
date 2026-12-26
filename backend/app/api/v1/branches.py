@@ -2,7 +2,7 @@ import uuid
 from typing import List
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
@@ -150,6 +150,7 @@ async def update_branch(
             df.act_prefix = payload.document_flow.act_prefix
             df.onec_department_code = payload.document_flow.onec_department_code
             df.default_1c_subject = AccountingSubjectEnum(payload.document_flow.default_1c_subject.value)
+            df.updated_at = func.now()
         else:
             db.add(
                 BranchDocumentFlow(
@@ -196,7 +197,7 @@ async def update_branch(
                 )
 
     await db.commit()
-    refreshed = (await db.execute(select(Branch).where(Branch.id == branch_id))).scalar_one()
+    refreshed = await db.get(Branch, branch_id, populate_existing=True)
     return serialize_branch(refreshed)
 
 

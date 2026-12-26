@@ -1,0 +1,47 @@
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      CORS_ORIGINS: "[]"
+      DATABASE_URL: postgresql+asyncpg://spectech:${MVP_POSTGRES_PASSWORD:?Set MVP_POSTGRES_PASSWORD}@db:5432/buildingmachinedb
+      JWT_SECRET_KEY: ${MVP_JWT_SECRET_KEY:?Set MVP_JWT_SECRET_KEY}
+      MVP_ADMIN_PASSWORD: ${MVP_ADMIN_PASSWORD:-}
+    ports:
+      - "8080:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    command:
+      - sh
+      - -ec
+      - |
+        python init_db.py --if-missing --existing-database --initialize-demo-admin
+        unset MVP_ADMIN_PASSWORD
+        exec python -m uvicorn app.main:app --host 0.0.0.0 --port 8000
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json, urllib.request; data = json.load(urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=3)); raise SystemExit(data.get('database') != 'connected')"
+      interval: 5s
+      timeout: 4s
+      retries: 15
+      start_period: 15s
+
+  db:
+    image: postgres:17-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: spectech
+      POSTGRES_DB: buildingmachinedb
+      POSTGRES_PASSWORD: ${MVP_POSTGRES_PASSWORD:?Set MVP_POSTGRES_PASSWORD}
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "spectech", "-d", "buildingmachinedb"]
+      interval: 3s
+      timeout: 3s
+      retries: 20

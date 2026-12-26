@@ -1,9 +1,6 @@
-import ipaddress
 from datetime import datetime, timezone
 from typing import List, Literal, Optional
-from urllib.parse import urlparse
 
-import httpx
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -16,6 +13,7 @@ from app.models.enums import AccountingSubjectEnum, ClientTypeEnum, SystemRoleEn
 from app.models.erp import AccountingSubject, OneCSyncLog
 from app.schemas.admin_legal import OneCIntegrationConfig
 from app.schemas.base import AccountingSubjectId, CamelModel
+from app.services.connection_probe import ProbeTargetNotAllowed, probe_http_status
 from app.services.serializers import load_one_c_config
 
 router = APIRouter(prefix="/integrations/1c", tags=["1C Accounting Integration (OOO & IP)"])
@@ -40,30 +38,6 @@ class OneCSyncRequest(CamelModel):
     entity_type: str
     entity_ids: List[str]
     onec_department_code: str = "00-000001"
-
-
-def _is_safe_probe_url(raw_url: str) -> bool:
-    try:
-        parsed = urlparse(raw_url.strip())
-    except Exception:
-        return False
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        return False
-    host = parsed.hostname.lower()
-    if host in {"0.0.0.0", "metadata.google.internal", "169.254.169.254"}:
-        return False
-    allow_lan = get_settings().allow_local_network_probes
-    if host in {"localhost", "127.0.0.1", "::1"} and not allow_lan:
-        return False
-    try:
-        ip = ipaddress.ip_address(host)
-        if ip.is_link_local or ip.is_multicast or ip.is_unspecified:
-            return False
-        if (ip.is_loopback or ip.is_private) and not allow_lan:
-            return False
-    except ValueError:
-        pass
-    return True
 
 
 @router.get("/config", response_model=OneCIntegrationConfig)
@@ -102,37 +76,37 @@ async def save_1c_config(
     return await load_one_c_config(db)
 
 
-@router.post("/test-connection")
+@router.post("/test-connection", responses={
+    401: {"description": "Требуется авторизация"},
+    403: {"description": "Нет прав на диагностику 1С"},
+})
 async def test_1c_connection(
     payload: OneCTestConnectionRequest,
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_roles(SystemRoleEnum.admin, SystemRoleEnum.top_manager, SystemRoleEnum.accountant)),
 ) -> dict:
     checked_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
-    if not _is_safe_probe_url(payload.odata_url):
+    settings = get_settings()
+    try:
+        status = await probe_http_status(
+            payload.odata_url, settings.onec_probe_urls, allow_local=settings.allow_local_network_probes,
+        )
+    except ProbeTargetNotAllowed:
         return {
             "connected": False,
             "checkedAt": checked_at,
-            "message": f"Некорректный или запрещённый URL публикации 1С для {payload.entity_name or payload.subject_id.value}. Укажите внешний/корпоративный https://...",
+            "message": "Адрес диагностики 1С отсутствует в списке разрешённых или запрещён сетевой политикой.",
         }
-    try:
-        async with httpx.AsyncClient(timeout=2.5) as client:
-            probe = await client.head(payload.odata_url)
-        ok = probe.is_success
-        return {
-            "connected": ok,
-            "checkedAt": checked_at,
-            "message": (
-                f"Узел 1С ({payload.entity_name}) ответил HTTP {probe.status_code} ({payload.exchange_format}). Логин: {payload.api_login or 'не задан'}."
-                if ok
-                else f"Сервер 1С ({payload.entity_name}) вернул HTTP {probe.status_code}."
-            ),
-        }
-    except httpx.RequestError:
+    if status is None:
         return {
             "connected": False,
             "checkedAt": checked_at,
             "message": "Узел 1С недоступен из сети сервера.",
         }
+    return {
+        "connected": 200 <= status < 300,
+        "checkedAt": checked_at,
+        "message": f"Узел 1С вернул HTTP {status}. Проверена доступность HTTP, авторизация и обмен требуют отдельной проверки.",
+    }
 
 
 @router.post("/routing/resolve")

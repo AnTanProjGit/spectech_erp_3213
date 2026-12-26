@@ -7,21 +7,20 @@ import type {
   AccountingSubjectId,
   AnomalyAlert,
   CRMDeal,
-  CRMStage,
-  ChatAttachment,
   ChatMessage,
   ClosingDocumentRecord,
   DriverProfile,
   DriverReplacementRecord,
   Equipment,
   FleetBranch,
-  InvoiceStatus,
   KnowledgeDoc,
   LegalDocument,
   LegalHistoryEntry,
+  LlmAdminSettings,
   MaxCustomerBotConfig,
   OneCIntegrationConfig,
   RentalOrder,
+  PaymentCategory,
   ShiftReport,
   StatusNotificationItem,
   StatusNotificationSettings,
@@ -29,6 +28,12 @@ import type {
   SystemRoleId,
   TelemetryEquipmentBinding,
 } from '../types';
+import type { components, paths } from './openapi.generated';
+
+type ApiSchemas = components['schemas'];
+type FileUpload = paths['/api/v1/files/upload']['post']['requestBody']['content']['multipart/form-data'];
+type ExcelImport = paths['/api/v1/exchange/excel/import']['post']['requestBody']['content']['multipart/form-data'];
+type ExcelExportQuery = NonNullable<paths['/api/v1/exchange/excel/export']['get']['parameters']['query']>;
 
 export interface AuthUser {
   id: string;
@@ -136,7 +141,7 @@ function normalizeEndpointPath(rawPath: string): string {
   return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
 }
 
-export async function apiRequest<T = any>(
+export async function apiRequest<T = unknown>(
   path: string,
   options: {
     method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
@@ -205,7 +210,7 @@ export async function apiRequest<T = any>(
       if (typeof errData?.detail === 'string') {
         message = errData.detail;
       } else if (Array.isArray(errData?.detail)) {
-        message = errData.detail.map((e: any) => e?.msg || JSON.stringify(e)).join('; ');
+        message = errData.detail.map((e: { msg?: string }) => e?.msg || JSON.stringify(e)).join('; ');
       } else if (errData?.error) {
         message = errData.error;
       }
@@ -233,12 +238,45 @@ export interface OcrSettings {
   modelUploadedAt: Record<string, string>;
 }
 
-export interface ShiftMeterBaseline {
-  startHours: number;
-  source: 'last_shift' | 'equipment';
-  savedAt: string | null;
-  shiftDate: string | null;
-  shiftNumber: string | null;
+export type ShiftMeterBaseline = ApiSchemas['ShiftMeterBaseline'];
+
+export type ExcelImportResult = ApiSchemas['ExcelImportResult'];
+
+export interface DriverReconciliationResponse {
+  driverId: string;
+  branchId: string;
+  driverName: string;
+  month: string;
+  cardLast4: string | null;
+  monthlyLimitRub: number;
+  spentRub: number;
+  remainingBalanceRub: number;
+  reallocatedFuelRub: number;
+  fuelDeviationRub: number;
+  transactionsCount: number;
+  auditAlertsCount: number;
+  transactions: Array<{
+    id: string;
+    date: string;
+    category: PaymentCategory;
+    sourceEquipmentId: string;
+    targetEquipmentId: string | null;
+    liters: number;
+    amountRub: number;
+    reallocatedToTarget: boolean;
+    siteName: string;
+    comment: string;
+  }>;
+}
+
+type ContextRow = Record<string, string | number | boolean | null | undefined | string[]>;
+
+function multipartBody(fields: Record<string, string | File>): FormData {
+  const body = new FormData();
+  for (const [name, value] of Object.entries(fields)) {
+    body.append(name, value);
+  }
+  return body;
 }
 
 export interface OcrPhoto {
@@ -271,30 +309,23 @@ export const fastApiClient = {
     body.append('file', file);
     return apiRequest<OcrSettings>('/admin/ocr/models', { method: 'POST', body });
   },
-  ocrShift: (imageBase64: string, target: 'start' | 'stop', equipmentId: string, shiftDate: string) =>
-    apiRequest<{
-      success: boolean;
-      readingId: string | null;
-      savedAt: string | null;
-      reason: 'no_image' | 'unavailable' | 'unreadable' | null;
-      extractedData: {
-        hourMeterPhotoConfidence: number;
-        detectedStartHours: number | null;
-        detectedEndHours: number | null;
-      } | null;
-    }>('/timesheets/ocr-shift', { method: 'POST', body: { imageBase64, target, equipmentId, shiftDate } }),
+  ocrShift: (imageBase64: string, target: ApiSchemas['OcrMeterRequest']['target'], equipmentId: string, shiftDate: string) =>
+    apiRequest<ApiSchemas['OcrMeterResponse']>('/timesheets/ocr-shift', {
+      method: 'POST',
+      body: { imageBase64, target, equipmentId, shiftDate } satisfies Omit<ApiSchemas['OcrMeterRequest'], 'equipmentType'>,
+    }),
   getShiftMeterBaseline: (equipmentId: string, date: string) =>
     apiRequest<ShiftMeterBaseline>(
       '/timesheets/meter-baseline/' + encodeURIComponent(equipmentId) + '?through=' + encodeURIComponent(date),
     ),
   // Health & Auth
   health: () =>
-    apiRequest<{ status: string; service: string; version: string; database: string }>('/health', {
+    apiRequest<ApiSchemas['HealthResponse']>('/health', {
       skipAuthRetry: true,
     }),
 
   bootstrapStatus: () =>
-    apiRequest<{ bootstrapEnabled: boolean; usersCount: number }>('/auth/bootstrap-status', {
+    apiRequest<ApiSchemas['BootstrapStatusResponse']>('/auth/bootstrap-status', {
       skipAuthRetry: true,
     }),
 
@@ -326,7 +357,7 @@ export const fastApiClient = {
     return session;
   },
 
-  me: () => apiRequest<{ user: AuthUser; policy: unknown }>('/auth/me'),
+  me: () => apiRequest<ApiSchemas['CurrentUserResponse']>('/auth/me'),
 
   logout: () => {
     setAuthSession(null);
@@ -391,138 +422,79 @@ export const fastApiClient = {
     }),
 
   // Timesheets & Shifts
-  submitShift: (payload: Omit<ShiftReport, 'id' | 'shiftNumber' | 'fuelHourlyCalculated' | 'status' | 'calculatedSalary' | 'startHours' | 'endHours'> & { startHours?: number; endHours?: number } & Record<string, any>) =>
-    apiRequest<ShiftReport>('/timesheets/shifts/submit', { method: 'POST', body: payload }),
+  submitShift: (payload: ApiSchemas['ShiftReportCreate']) =>
+    apiRequest<ApiSchemas['ShiftReportResponse']>('/timesheets/shifts/submit', { method: 'POST', body: payload }),
 
   approveShift: (shiftId: string) =>
-    apiRequest<ShiftReport>(`/timesheets/shifts/${encodeURIComponent(shiftId)}/approve`, {
+    apiRequest<ApiSchemas['ShiftReportResponse']>(`/timesheets/shifts/${encodeURIComponent(shiftId)}/approve`, {
       method: 'POST',
     }),
 
-  moderateShift: (shiftId: string, payload: Partial<ShiftReport>) =>
-    apiRequest<ShiftReport>(`/timesheets/shifts/${encodeURIComponent(shiftId)}/moderate`, {
+  moderateShift: (shiftId: string, payload: ApiSchemas['ShiftModerateRequest']) =>
+    apiRequest<ApiSchemas['ShiftReportResponse']>(`/timesheets/shifts/${encodeURIComponent(shiftId)}/moderate`, {
       method: 'PATCH',
       body: payload,
     }),
 
   // CRM Deals
-  createDeal: (payload: Partial<CRMDeal>) =>
-    apiRequest<CRMDeal>('/crm/deals', { method: 'POST', body: payload }),
+  createDeal: (payload: ApiSchemas['CRMDealCreate']) =>
+    apiRequest<ApiSchemas['CRMDealResponse']>('/crm/deals', { method: 'POST', body: payload }),
 
-  updateDeal: (dealId: string, payload: Partial<CRMDeal>) =>
-    apiRequest<CRMDeal>(`/crm/deals/${encodeURIComponent(dealId)}`, {
+  updateDeal: (dealId: string, payload: ApiSchemas['CRMDealUpdate']) =>
+    apiRequest<ApiSchemas['CRMDealResponse']>(`/crm/deals/${encodeURIComponent(dealId)}`, {
       method: 'PATCH',
       body: payload,
     }),
 
-  moveDealStage: (dealId: string, stage: CRMStage) =>
-    apiRequest<CRMDeal>(`/crm/deals/${encodeURIComponent(dealId)}/stage`, {
+  moveDealStage: (dealId: string, stage: ApiSchemas['CRMDealStagePatch']['stage']) =>
+    apiRequest<ApiSchemas['CRMDealResponse']>(`/crm/deals/${encodeURIComponent(dealId)}/stage`, {
       method: 'PATCH',
-      body: { stage },
+      body: { stage } satisfies ApiSchemas['CRMDealStagePatch'],
     }),
 
-  closeDealShift: (dealId: string, payload: { date: string; shiftSlot: 1 | 2; hours: number }) =>
-    apiRequest(`/crm/deals/${encodeURIComponent(dealId)}/close-shift`, {
+  closeDealShift: (dealId: string, payload: ApiSchemas['CloseDealShiftRequest']) =>
+    apiRequest<ApiSchemas['CloseDealShiftResponse']>(`/crm/deals/${encodeURIComponent(dealId)}/close-shift`, {
       method: 'POST',
       body: payload,
     }),
 
-  closeDealVolume: (dealId: string, volumeHours: number) =>
-    apiRequest(`/crm/deals/${encodeURIComponent(dealId)}/close-volume`, {
+  closeDealVolume: (dealId: string, volumeHours: ApiSchemas['CloseDealVolumeRequest']['volumeHours']) =>
+    apiRequest<ApiSchemas['CloseDealVolumeResponse']>(`/crm/deals/${encodeURIComponent(dealId)}/close-volume`, {
       method: 'POST',
-      body: { volumeHours },
+      body: { volumeHours } satisfies ApiSchemas['CloseDealVolumeRequest'],
     }),
 
   archiveExpiredDeals: () =>
-    apiRequest<{ archivedCount: number }>('/crm/deals/archive-expired', { method: 'POST' }),
+    apiRequest<ApiSchemas['ArchiveExpiredDealsResponse']>('/crm/deals/archive-expired', { method: 'POST' }),
 
   // Rental Orders & Closing Docs
-  createOrder: (payload: {
-    branchId: string;
-    dealId?: string;
-    orderNumber?: string;
-    clientName: string;
-    clientType?: string;
-    hasContract?: boolean;
-    accountingSubject?: AccountingSubjectId;
-    equipmentId: string;
-    operatorName: string;
-    siteAddress: string;
-    startDate: string;
-    endDate: string;
-    plannedHours: number;
-    hourlyRate: number;
-  }) => apiRequest<RentalOrder>('/rentals/orders', { method: 'POST', body: payload }),
+  createOrder: (payload: ApiSchemas['RentalOrderCreate']) =>
+    apiRequest<ApiSchemas['RentalOrderResponse']>('/rentals/orders', { method: 'POST', body: payload }),
 
   toggleOrderAct: (orderId: string) =>
-    apiRequest<{
-      id: string;
-      actSigned: boolean;
-      signedAt?: string | null;
-      notification?: StatusNotificationItem | null;
-    }>(`/rentals/orders/${encodeURIComponent(orderId)}/toggle-act`, { method: 'PATCH' }),
+    apiRequest<ApiSchemas['ToggleOrderActResponse']>(`/rentals/orders/${encodeURIComponent(orderId)}/toggle-act`, { method: 'PATCH' }),
 
-  saveClosingDoc: (payload: ClosingDocumentRecord) =>
-    apiRequest<{ document: ClosingDocumentRecord; notification?: StatusNotificationItem | null }>(
+  saveClosingDoc: (payload: ApiSchemas['ClosingDocumentRecord']) =>
+    apiRequest<ApiSchemas['SaveClosingDocumentResponse']>(
       '/closing-docs',
       { method: 'POST', body: payload },
     ),
 
-  closeVolumeAndSign: (payload: {
-    sourceType: 'order' | 'deal';
-    sourceId: string;
-    actNumber: string;
-    ks2Number: string;
-    ks3Number?: string;
-    docDate: string;
-    periodStart: string;
-    periodEnd: string;
-    quantity: number;
-    unitLabel: string;
-    rateRub: number;
-    workDescription: string;
-    accountingSubject: AccountingSubjectId;
-  }) =>
-    apiRequest<{
-      act: ClosingDocumentRecord;
-      ks2: ClosingDocumentRecord;
-      ks3?: ClosingDocumentRecord | null;
-      notification?: StatusNotificationItem | null;
-    }>('/closing-docs/close-volume', { method: 'POST', body: payload }),
+  closeVolumeAndSign: (payload: ApiSchemas['CloseVolumeRequest']) =>
+    apiRequest<ApiSchemas['CloseVolumeResponse']>('/closing-docs/close-volume', { method: 'POST', body: payload }),
 
-  issueInvoice: (payload: {
-    sourceType: 'order' | 'deal';
-    sourceId: string;
-    invoiceNumber: string;
-    invoiceDate: string;
-    periodStart: string;
-    periodEnd: string;
-    quantity: number;
-    unitLabel: string;
-    rateRub: number;
-    workDescription: string;
-    accountingSubject: AccountingSubjectId;
-    invoiceStatus: InvoiceStatus;
-    paidAmountRub: number;
-  }) =>
-    apiRequest<{ invoice: ClosingDocumentRecord; notification?: StatusNotificationItem | null }>(
+  issueInvoice: (payload: ApiSchemas['IssueInvoiceRequest']) =>
+    apiRequest<ApiSchemas['IssueInvoiceResponse']>(
       '/closing-docs/invoices/issue',
       { method: 'POST', body: payload },
     ),
 
   updateInvoiceStatus: (
-    sourceType: 'order' | 'deal',
+    sourceType: ApiSchemas['UpdateInvoiceStatusResponse']['sourceType'],
     sourceId: string,
-    payload: { invoiceStatus: InvoiceStatus; paidAmountRub: number },
+    payload: ApiSchemas['UpdateInvoiceStatusRequest'],
   ) =>
-    apiRequest<{
-      sourceType: string;
-      sourceId: string;
-      invoiceStatus: InvoiceStatus;
-      paidAmount: number;
-      debtAmount: number;
-      notification?: StatusNotificationItem | null;
-    }>(
+    apiRequest<ApiSchemas['UpdateInvoiceStatusResponse']>(
       `/closing-docs/invoices/${encodeURIComponent(sourceType)}/${encodeURIComponent(sourceId)}/status`,
       { method: 'PATCH', body: payload },
     ),
@@ -540,7 +512,7 @@ export const fastApiClient = {
   setDriverReplacement: (equipmentId: string, payload: DriverReplacementRecord) =>
     apiRequest<DriverReplacementRecord>(
       `/drivers/replacements/${encodeURIComponent(equipmentId)}`,
-      { method: 'PUT', body: payload },
+      { method: 'PUT', body: { driverId: payload.driverId, reason: payload.reason } },
     ),
 
   clearDriverReplacement: (equipmentId: string) =>
@@ -548,11 +520,11 @@ export const fastApiClient = {
       method: 'DELETE',
     }),
 
-  submitDriverCardExpense: (payload: unknown) =>
-    apiRequest('/driver-bot/card-expenses', { method: 'POST', body: payload }),
+  submitDriverCardExpense: (payload: ApiSchemas['DriverCardExpenseCreate']) =>
+    apiRequest<ApiSchemas['DriverCardExpenseResponse']>('/driver-bot/card-expenses', { method: 'POST', body: payload }),
 
   getDriverReconciliation: (driverId: string, month?: string) =>
-    apiRequest(
+    apiRequest<DriverReconciliationResponse>(
       `/driver-bot/monthly-reconciliation/${encodeURIComponent(driverId)}${
         month ? `?month=${encodeURIComponent(month)}` : ''
       }`,
@@ -562,12 +534,12 @@ export const fastApiClient = {
   postChatMessage: (payload: Omit<ChatMessage, 'id' | 'timestamp'>) =>
     apiRequest<ChatMessage>('/chat/messages', { method: 'POST', body: payload }),
 
-  uploadFile: (file: File, category: 'requisites' | 'site_photo' | 'other' = 'other') => {
-    const fd = new FormData();
-    fd.append('file', file);
-    fd.append('category', category);
-    return apiRequest<ChatAttachment>('/files/upload', { method: 'POST', body: fd });
+  uploadFile: (file: File, branchId: string, category: NonNullable<FileUpload['category']> = 'other') => {
+    const fields = { file, category, branch_id: branchId } satisfies Omit<FileUpload, 'file'> & { file: File };
+    return apiRequest<ApiSchemas['FileUploadResponse']>('/files/upload', { method: 'POST', body: multipartBody(fields) });
   },
+  downloadFile: (id: string) =>
+    apiRequest<Blob>('/files/' + encodeURIComponent(id), { rawResponse: true }),
 
   confirmWorkInChat: (payload: {
     branchId: string;
@@ -586,18 +558,18 @@ export const fastApiClient = {
 
   queryChatAgent: (payload: {
     query: string;
-    history?: Array<{ role: string; text: string }>;
+    history?: Array<{ role: 'user' | 'assistant'; text: string }>;
     branchId?: string;
     branchName?: string;
-    chatMessages?: unknown[];
-    knowledgeBase?: unknown[];
-    crmDeals?: unknown[];
-    rentalOrders?: unknown[];
-    fleetUnits?: unknown[];
-    drivers?: unknown[];
-    legalDocuments?: unknown[];
-    closingDocs?: unknown[];
-    shiftReports?: unknown[];
+    chatMessages?: ContextRow[];
+    knowledgeBase?: ContextRow[];
+    crmDeals?: ContextRow[];
+    rentalOrders?: ContextRow[];
+    fleetUnits?: ContextRow[];
+    drivers?: ContextRow[];
+    legalDocuments?: ContextRow[];
+    closingDocs?: ContextRow[];
+    shiftReports?: ContextRow[];
     llmConfig?: { model?: string; systemInstructionSuffix?: string };
   }) =>
     apiRequest<{
@@ -731,11 +703,11 @@ export const fastApiClient = {
     payload: {
       query: string;
       agentType: string;
-      contextData?: Record<string, any>;
-      llmConfig?: Record<string, any>;
+      contextData?: Record<string, unknown>;
+      llmConfig?: Partial<LlmAdminSettings>;
     },
   ) =>
-    apiRequest<{ success: boolean; source: string; data: any }>(
+    apiRequest<{ success: boolean; source: string; data: Record<string, unknown> }>(
       '/ai/query',
       { method: 'POST', body: payload },
     ),
@@ -747,17 +719,14 @@ export const fastApiClient = {
     ),
 
   // Excel (.xlsx) Exchange
-  exportBranchExcel: (scope: string, branchId: string) =>
+  exportBranchExcel: (scope: NonNullable<ExcelExportQuery['scope']>, branchId: string) =>
     apiRequest<Blob>(
       `/exchange/excel/export?scope=${encodeURIComponent(scope)}&branch_id=${encodeURIComponent(branchId)}`,
       { rawResponse: true },
     ),
 
-  importBranchExcel: (file: File, mode: 'merge' | 'replace', branchId: string) => {
-    const fd = new FormData();
-    fd.append('file', file);
-    fd.append('mode', mode);
-    fd.append('branch_id', branchId);
-    return apiRequest('/exchange/excel/import', { method: 'POST', body: fd });
+  importBranchExcel: (file: File, mode: NonNullable<ExcelImport['mode']>, branchId: string) => {
+    const fields = { file, mode, branch_id: branchId } satisfies Omit<ExcelImport, 'file'> & { file: File };
+    return apiRequest<ExcelImportResult>('/exchange/excel/import', { method: 'POST', body: multipartBody(fields) });
   },
 };

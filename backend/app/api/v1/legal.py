@@ -13,7 +13,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import enforce_branch_scope, get_current_user
+from app.core.security import enforce_branch_scope, get_current_user, require_permission
 from app.models.admin import SystemAdminConfigModel, User
 from app.models.branch import Branch, BranchDocumentFlow
 from app.models.customer import Client
@@ -87,7 +87,7 @@ async def list_legal_documents(
     kind: Optional[LegalDocKindEnum] = Query(default=None),
     doc_status: Optional[LegalDocStatusEnum] = Query(default=None, alias="status"),
     search: Optional[str] = Query(default=None),
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_permission(page="contracts")),
     db: AsyncSession = Depends(get_db),
 ) -> List[LegalDocumentResponse]:
     stmt = select(Contract).order_by(Contract.updated_at.desc())
@@ -114,7 +114,7 @@ async def list_legal_documents(
 @router.post("/documents", response_model=LegalDocumentResponse, status_code=status.HTTP_201_CREATED)
 async def create_legal_document(
     payload: LegalDocumentCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="contracts", min_level="edit")),
     db: AsyncSession = Depends(get_db),
 ) -> LegalDocumentResponse:
     _forbid_accountant_mutation(current_user)
@@ -149,7 +149,7 @@ async def create_legal_document(
 async def update_legal_document(
     doc_id: str,
     payload: LegalDocumentUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="contracts", min_level="edit")),
     db: AsyncSession = Depends(get_db),
 ) -> LegalDocumentResponse:
     _forbid_accountant_mutation(current_user)
@@ -185,7 +185,7 @@ async def update_legal_document(
 @router.post("/documents/import", response_model=List[LegalDocumentResponse], status_code=status.HTTP_201_CREATED)
 async def import_legal_documents(
     items: List[LegalDocumentCreate],
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="contracts", min_level="edit")),
     db: AsyncSession = Depends(get_db),
 ) -> List[LegalDocumentResponse]:
     _forbid_accountant_mutation(current_user)
@@ -220,7 +220,7 @@ async def import_legal_documents(
 @router.post("/documents/auto-from-customer", response_model=LegalDocumentResponse)
 async def auto_contract_from_customer(
     payload: AutoCustomerContractRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="contracts", min_level="edit")),
     db: AsyncSession = Depends(get_db),
 ) -> LegalDocumentResponse:
     _forbid_accountant_mutation(current_user)
@@ -288,7 +288,7 @@ async def auto_contract_from_customer(
 async def publish_legal_to_kb(
     doc_id: str,
     payload: LegalPublishToKbRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="contracts", min_level="edit", field="canEditKnowledgeBase")),
     db: AsyncSession = Depends(get_db),
 ) -> KnowledgeDocResponse:
     _forbid_accountant_mutation(current_user)
@@ -353,7 +353,7 @@ async def export_single_legal_document(
     fmt: str = Query(default="docx", alias="format"),
     anonymize: bool = Query(default=False),
     include_metadata: bool = Query(default=True),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="contracts")),
     db: AsyncSession = Depends(get_db),
 ) -> Response:
     doc = (await db.execute(select(Contract).where(Contract.id == doc_id))).scalar_one_or_none()
@@ -425,7 +425,7 @@ async def export_single_legal_document(
 @router.post("/export-log")
 async def log_legal_export(
     payload: LegalExportLogRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="contracts")),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     if not payload.document_id:
@@ -439,7 +439,7 @@ async def log_legal_export(
 
 @router.get("/history", response_model=List[LegalHistoryEntryResponse])
 async def list_legal_history(
-    _user: User = Depends(get_current_user),
+    _user: User = Depends(require_permission(page="contracts")),
     db: AsyncSession = Depends(get_db),
 ) -> List[LegalHistoryEntryResponse]:
     rows = (await db.execute(select(LegalHistory).order_by(LegalHistory.created_at.desc()))).scalars().all()
@@ -463,7 +463,7 @@ def _serialize_dispute(d: LegalDispute) -> LegalDisputeResponse:
 async def list_legal_disputes(
     branch_id: Optional[str] = Query(default=None),
     dispute_status: Optional[LegalDocStatusEnum] = Query(default=None, alias="status"),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="contracts")),
     db: AsyncSession = Depends(get_db),
 ) -> List[LegalDisputeResponse]:
     scoped = enforce_branch_scope(current_user, branch_id)
@@ -479,7 +479,7 @@ async def list_legal_disputes(
 @router.post("/disputes", response_model=LegalDisputeResponse, status_code=status.HTTP_201_CREATED)
 async def create_legal_dispute(
     payload: LegalDisputeCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="contracts", min_level="edit")),
     db: AsyncSession = Depends(get_db),
 ) -> LegalDisputeResponse:
     _forbid_accountant_mutation(current_user)
@@ -510,7 +510,7 @@ async def create_legal_dispute(
 async def update_legal_dispute(
     dispute_id: str,
     payload: LegalDisputeUpdate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="contracts", min_level="edit")),
     db: AsyncSession = Depends(get_db),
 ) -> LegalDisputeResponse:
     _forbid_accountant_mutation(current_user)

@@ -1,11 +1,17 @@
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import enforce_branch_scope, get_current_user
+from app.core.security import (
+    can_view_page,
+    enforce_branch_scope,
+    get_current_user,
+    has_company_branch_access,
+    load_role_policy,
+)
 from app.models.admin import User
 from app.models.audit import AnomalyAlert
 from app.models.branch import Branch
@@ -19,7 +25,7 @@ from app.schemas.base import CamelModel
 from app.services.analytics_service import serialize_equipment
 from app.services.branch_cascade import serialize_branch
 from app.services.closing_docs_service import serialize_closing_doc
-from app.services.crm_service import apply_deal_retention_48h, serialize_deal
+from app.services.crm_service import serialize_deal
 from app.services.serializers import (
     build_driver_profiles,
     load_admin_config,
@@ -47,18 +53,19 @@ async def get_workspace_bootstrap(
     current_user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> WorkspaceBootstrapResponse:
-    # Enforce 48h retention on completed deals before serving snapshot
-    await apply_deal_retention_48h(db)
-
     branches = (await db.execute(select(Branch).order_by(Branch.is_headquarters.desc(), Branch.code))).scalars().all()
     requested_branch = branch_id or current_user.branch_id or "all"
     scoped_branch = enforce_branch_scope(current_user, requested_branch) or "all"
+    policy = await load_role_policy(db, current_user)
 
     active_branch_obj = next((b for b in branches if b.id == scoped_branch), None)
+    if scoped_branch != "all" and active_branch_obj is None:
+        raise HTTPException(404, "Участок не найден")
     isolate_contour_a = (
         scoped_branch != "all"
-        and active_branch_obj is not None
-        and (active_branch_obj.document_flow.isolate_crm_and_erp if active_branch_obj.document_flow else True)
+        and (not has_company_branch_access(current_user)
+             or not active_branch_obj.document_flow
+             or active_branch_obj.document_flow.isolate_crm_and_erp)
     )
 
     eq_stmt = select(Equipment)
@@ -85,18 +92,28 @@ async def get_workspace_bootstrap(
 
     deal_rows = (await db.execute(deal_stmt)).scalars().all()
     order_rows = (await db.execute(order_stmt)).scalars().all()
-    cdoc_rows = (await db.execute(cdoc_stmt)).scalars().all()
+    document_sources = []
+    if can_view_page(policy, "crm"):
+        document_sources.append("deal")
+    if can_view_page(policy, "rentals"):
+        document_sources.append("order")
+    cdoc_rows = []
+    if document_sources:
+        cdoc_rows = (await db.scalars(cdoc_stmt.where(ClosingDocument.source_type.in_(document_sources)))).all()
     shift_rows = (await db.execute(shift_stmt)).scalars().all()
     shift_ocr = await load_shift_ocr(db, [shift.id for shift in shift_rows])
     ano_rows = (await db.execute(ano_stmt)).scalars().all()
-    chat_rows = (await db.execute(chat_stmt)).scalars().all()
+    chat_rows = (await db.execute(chat_stmt)).scalars().all() if can_view_page(policy, "chat") else []
     notif_rows = (await db.execute(notif_stmt)).scalars().all()
 
     drivers, replacements = await build_driver_profiles(db, scoped_branch if isolate_contour_a else None)
 
     # Contour B (Centralized unified registries across company)
-    legal_rows = (await db.execute(select(Contract).order_by(Contract.updated_at.desc()))).scalars().all()
-    history_rows = (await db.execute(select(LegalHistory).order_by(LegalHistory.created_at.desc()))).scalars().all()
+    legal_rows = []
+    history_rows = []
+    if can_view_page(policy, "contracts"):
+        legal_rows = (await db.scalars(select(Contract).order_by(Contract.updated_at.desc()))).all()
+        history_rows = (await db.scalars(select(LegalHistory).order_by(LegalHistory.created_at.desc()))).all()
     kb_rows = (await db.execute(select(KnowledgeDocument))).scalars().all()
     max_cfg_rows = (await db.execute(select(MaxCustomerBotConfig))).scalars().all()
     notif_settings_row = (

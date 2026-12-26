@@ -4,15 +4,22 @@ import uuid
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import List, Literal, Optional
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, UploadFile, status
-from sqlalchemy import func, select
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Response, UploadFile, status
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import enforce_branch_scope, get_current_user
-from app.models.admin import SystemAdminConfigModel, User
+from app.core.security import (
+    can_view_page,
+    enforce_branch_scope,
+    get_current_user,
+    load_role_policy,
+    require_permission,
+)
+from app.models.admin import RoleAccessPolicy, SystemAdminConfigModel, User
+from app.models.branch import Branch
 from app.models.crm import CRMDeal, ClientCommunication, DealConfirmation, MaxCustomerBotConfig
 from app.models.enums import (
     AccountingSubjectEnum,
@@ -36,6 +43,7 @@ from app.schemas.base import CamelModel
 from app.schemas.crm_erp import ChatMessageCreate, ChatMessageResponse
 from app.services.ai_service import run_chat_agent_search
 from app.services.analytics_service import serialize_equipment
+from app.services.attachments import MAX_UPLOAD_BYTES, MIME_TYPES, matches_type, resolve_attachment
 from app.services.closing_docs_service import serialize_closing_doc
 from app.services.crm_service import serialize_deal
 from app.services.serializers import (
@@ -49,8 +57,6 @@ from app.services.timesheets_service import serialize_shift
 
 router = APIRouter(tags=["Operational Chat, Files & MAX Bot"])
 
-MAX_UPLOAD_BYTES = 10 * 1024 * 1024
-ALLOWED_UPLOAD_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".pdf", ".docx", ".xlsx", ".txt"}
 
 
 class ConfirmWorkRequest(CamelModel):
@@ -86,11 +92,14 @@ class MaxDispatchRequest(CamelModel):
     message: str
 
 
-@router.get("/chat/messages", response_model=List[ChatMessageResponse])
+@router.get(
+    "/chat/messages", response_model=List[ChatMessageResponse],
+    responses={403: {"description": "Чтение чата запрещено ролью или участком"}},
+)
 async def list_chat_messages(
     branch_id: Optional[str] = Query(default="all"),
     deal_id: Optional[str] = Query(default=None),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="chat")),
     db: AsyncSession = Depends(get_db),
 ) -> List[ChatMessageResponse]:
     scoped = enforce_branch_scope(current_user, branch_id)
@@ -103,13 +112,17 @@ async def list_chat_messages(
     return [serialize_chat_message(r) for r in rows]
 
 
-@router.post("/chat/messages", response_model=ChatMessageResponse, status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/chat/messages", response_model=ChatMessageResponse, status_code=status.HTTP_201_CREATED,
+    responses={403: {"description": "Отправка сообщений запрещена ролью или участком"}},
+)
 async def post_chat_message(
     payload: ChatMessageCreate,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="chat", min_level="edit")),
     db: AsyncSession = Depends(get_db),
 ) -> ChatMessageResponse:
     enforce_branch_scope(current_user, payload.branch_id)
+    attachment = await resolve_attachment(db, payload.attachment.id, payload.branch_id) if payload.attachment else None
     msg = ClientCommunication(
         id=f"msg-{uuid.uuid4().hex[:10]}",
         branch_id=payload.branch_id,
@@ -117,7 +130,7 @@ async def post_chat_message(
         sender_name=payload.sender_name,
         sender_role=payload.sender_role,
         message_text=payload.text,
-        attachment=payload.attachment.model_dump(by_alias=True) if payload.attachment else None,
+        attachment=attachment.model_dump(by_alias=True) if attachment else None,
         confirmation=payload.confirmation.model_dump(by_alias=True) if payload.confirmation else None,
     )
     db.add(msg)
@@ -126,44 +139,88 @@ async def post_chat_message(
     return serialize_chat_message(msg)
 
 
-@router.post("/files/upload", response_model=FileUploadResponse, status_code=status.HTTP_201_CREATED)
+@router.post("/files/upload", response_model=FileUploadResponse, status_code=status.HTTP_201_CREATED, responses={
+    401: {"description": "Требуется авторизация"},
+    403: {"description": "Загрузка в участок запрещена"},
+    404: {"description": "Участок не найден"},
+    413: {"description": "Размер файла превышает 10 МБ"},
+    415: {"description": "Неподдерживаемый формат файла"},
+})
 async def upload_file(
     file: UploadFile = File(...),
     category: Literal["requisites", "site_photo", "other"] = Form("other"),
-    _user: User = Depends(get_current_user),
+    branch_id: str = Form(...),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
 ) -> FileUploadResponse:
-    settings = get_settings()
-    orig_name = Path(file.filename or "file.bin").name
+    enforce_branch_scope(user, branch_id)
+    pages = await db.scalar(select(RoleAccessPolicy.pages).where(RoleAccessPolicy.role_code == user.role))
+    if not pages or not any(pages.get(page) == "edit" for page in ("chat", "crm")):
+        raise HTTPException(403, "Загрузка вложений запрещена вашей ролью")
+    if await db.get(Branch, branch_id) is None:
+        raise HTTPException(404, "Участок не найден")
+    orig_name = Path((file.filename or "").replace(chr(92), "/")).name
     ext = Path(orig_name).suffix.lower()
-    if ext not in ALLOWED_UPLOAD_EXTENSIONS:
-        raise HTTPException(status_code=400, detail=f"Неподдерживаемый формат файла: {ext}")
+    if ext not in MIME_TYPES or len(orig_name) > 255 or any(ord(char) < 32 for char in orig_name):
+        raise HTTPException(415, "Неподдерживаемое имя или формат файла")
 
-    raw = await file.read()
+    raw = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(raw) > MAX_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="Размер файла превышает 10 МБ")
+    if not raw or not matches_type(ext, raw):
+        raise HTTPException(415, "Содержимое файла не соответствует формату")
 
-    file_id = f"file-{uuid.uuid4().hex[:10]}"
-    safe_filename = f"{file_id}{ext}"
-    base_dir = settings.upload_path
-    dest = (base_dir / safe_filename).resolve()
-    if not dest.is_relative_to(base_dir):
-        raise HTTPException(status_code=400, detail="Недопустимый путь сохранения файла")
-    dest.write_bytes(raw)
+    file_id = f"file-{uuid.uuid4().hex}"
+    await db.execute(text(
+        "INSERT INTO crm.attachments (id, branch_id, uploaded_by, name, mime_type, category, content) "
+        "VALUES (:id, :branch, :user, :name, :mime, :category, :content)"
+    ), {"id": file_id, "branch": branch_id, "user": user.id, "name": orig_name,
+        "mime": MIME_TYPES[ext], "category": category, "content": raw})
+    await db.commit()
 
     return FileUploadResponse(
         id=file_id,
         name=orig_name,
         size=len(raw),
-        mime_type=file.content_type or "application/octet-stream",
+        mime_type=MIME_TYPES[ext],
         category=category,
-        preview_url=f"/uploads/{safe_filename}",
+        preview_url=f"/api/v1/files/{file_id}",
     )
 
 
-@router.post("/chat/confirm-work")
+@router.get("/files/{file_id}", response_class=Response, responses={
+    200: {"content": {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}},
+    401: {"description": "Требуется авторизация"},
+    403: {"description": "Доступ к файлу запрещён"},
+    404: {"description": "Файл не найден"},
+})
+async def download_file(
+    file_id: str, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+) -> Response:
+    metadata = (await db.execute(text(
+        "SELECT branch_id, uploaded_by, name, mime_type FROM crm.attachments WHERE id = :id"
+    ), {"id": file_id})).one_or_none()
+    if metadata is None:
+        raise HTTPException(404, "Файл не найден")
+    enforce_branch_scope(user, metadata.branch_id)
+    if metadata.uploaded_by != user.id:
+        pages = await db.scalar(select(RoleAccessPolicy.pages).where(RoleAccessPolicy.role_code == user.role))
+        if not pages or not any(pages.get(page) in {"view", "edit"} for page in ("chat", "crm")):
+            raise HTTPException(403, "Доступ к вложениям запрещён вашей ролью")
+    content = await db.scalar(text("SELECT content FROM crm.attachments WHERE id = :id"), {"id": file_id})
+    if content is None:
+        raise HTTPException(404, "Файл не найден")
+    return Response(content, media_type=metadata.mime_type, headers={
+        "Content-Disposition": "attachment; filename*=UTF-8''" + quote(metadata.name, safe=""),
+        "Cache-Control": "private, no-store",
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+@router.post("/chat/confirm-work", responses={403: {"description": "Подтверждение работ запрещено"}})
 async def confirm_work_in_chat(
     payload: ConfirmWorkRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="chat", min_level="edit", field="canApproveShifts")),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
     enforce_branch_scope(current_user, payload.branch_id)
@@ -242,34 +299,52 @@ async def confirm_work_in_chat(
 @router.post("/chat/agent", response_model=ChatAgentQueryResponse)
 async def query_chat_agent(
     payload: ChatAgentQueryRequest,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="chat")),
     db: AsyncSession = Depends(get_db),
 ) -> ChatAgentQueryResponse:
-    scoped = enforce_branch_scope(current_user, payload.branch_id) if payload.branch_id else None
+    scoped = enforce_branch_scope(current_user, payload.branch_id)
     if scoped and scoped != "all":
-        chats = (
-            await db.execute(select(ClientCommunication).where(ClientCommunication.branch_id == scoped))
-        ).scalars().all()
-        deals = (await db.execute(select(CRMDeal).where(CRMDeal.branch_id == scoped))).scalars().all()
-        orders = (await db.execute(select(RentalOrder).where(RentalOrder.branch_id == scoped))).scalars().all()
-        eqs = (await db.execute(select(Equipment).where(Equipment.branch_id == scoped))).scalars().all()
-        drivers, _ = await build_driver_profiles(db, scoped)
-        cdocs = (await db.execute(select(ClosingDocument).where(ClosingDocument.branch_id == scoped))).scalars().all()
-        shifts = (await db.execute(select(ShiftReport).where(ShiftReport.branch_id == scoped))).scalars().all()
-        legals = (await db.execute(select(Contract))).scalars().all()
-        kbs = (await db.execute(select(KnowledgeDocument))).scalars().all()
+        policy = await load_role_policy(db, current_user)
+        chats = (await db.scalars(
+            select(ClientCommunication)
+            .where(ClientCommunication.branch_id == scoped)
+            .order_by(ClientCommunication.created_at.desc(), ClientCommunication.id.desc())
+            .limit(40)
+        )).all()
+        crm_visible = can_view_page(policy, "crm")
+        orders_visible = can_view_page(policy, "rentals")
+        deals = (await db.scalars(select(CRMDeal).where(CRMDeal.branch_id == scoped))).all() if crm_visible else []
+        orders = (await db.scalars(select(RentalOrder).where(RentalOrder.branch_id == scoped))).all() if orders_visible else []
+        eqs = (await db.scalars(select(Equipment).where(Equipment.branch_id == scoped))).all() if can_view_page(policy, "fleet") else []
+        fields = (policy.fields or {}) if policy else {}
+        drivers = []
+        if can_view_page(policy, "fleet_manager") and fields.get("canViewDriverMaxPhones"):
+            drivers, _ = await build_driver_profiles(db, scoped)
+        document_sources = [source for source, visible in (("deal", crm_visible), ("order", orders_visible)) if visible]
+        cdocs = []
+        if document_sources:
+            cdocs = (await db.scalars(select(ClosingDocument).where(
+                ClosingDocument.branch_id == scoped, ClosingDocument.source_type.in_(document_sources),
+            ))).all()
+        shifts = (await db.scalars(select(ShiftReport).where(ShiftReport.branch_id == scoped))).all() if can_view_page(policy, "timesheets") else []
+        legals = (await db.scalars(select(Contract))).all() if can_view_page(policy, "contracts") else []
+        kbs = (await db.scalars(select(KnowledgeDocument))).all() if can_view_page(policy, "knowledge") else []
         eq_map = {e.id: e.name for e in eqs}
         context_payload = {
             "activeScope": payload.branch_name,
-            "chatMessages": [serialize_chat_message(c).model_dump(by_alias=True) for c in chats[-40:]],
+            "chatMessages": [serialize_chat_message(c).model_dump(by_alias=True) for c in reversed(chats)],
             "knowledgeBase": [serialize_knowledge_doc(k).model_dump(by_alias=True) for k in kbs[:25]],
             "crmDeals": [serialize_deal(d).model_dump(by_alias=True) for d in deals[:35]],
             "rentalOrders": [serialize_order(o, eq_map.get(o.equipment_id)).model_dump(by_alias=True) for o in orders[:35]],
-            "fleetUnits": [serialize_equipment(e).model_dump(by_alias=True) for e in eqs[:40]],
+            "fleetUnits": [serialize_equipment(e).model_dump(by_alias=True, exclude={
+                "operating_profit_month", "margin_percent",
+            } if not fields.get("canViewFinancialMargin") else set()) for e in eqs[:40]],
             "drivers": [dr.model_dump(by_alias=True) for dr in drivers[:40]],
             "legalDocuments": [serialize_legal_doc(l).model_dump(by_alias=True) for l in legals[:25]],
             "closingDocs": [serialize_closing_doc(cd).model_dump(by_alias=True) for cd in cdocs[:30]],
-            "shiftReports": [serialize_shift(sh, eq_map.get(sh.equipment_id, "")).model_dump(by_alias=True) for sh in shifts[:25]],
+            "shiftReports": [serialize_shift(sh, eq_map.get(sh.equipment_id, "")).model_dump(by_alias=True, exclude={
+                "driver_phone", "card_last4",
+            } if not fields.get("canViewDriverMaxPhones") else set()) for sh in shifts[:25]],
         }
     else:
         context_payload = {

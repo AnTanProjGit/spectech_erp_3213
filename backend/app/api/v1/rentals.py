@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.core.security import enforce_branch_scope, get_current_user
+from app.core.security import enforce_branch_scope, get_current_user, require_permission
 from app.models.admin import User
 from app.models.branch import BranchDocumentFlow
 from app.models.crm import ClientCommunication, MaxCustomerBotConfig
@@ -19,7 +19,12 @@ from app.models.enums import (
 )
 from app.models.erp import RentalOrder, StatusNotification, StatusNotificationSettings
 from app.models.fleet import Equipment
-from app.schemas.crm_erp import RentalOrderCreate, RentalOrderResponse, StatusNotificationItem
+from app.schemas.crm_erp import (
+    RentalOrderCreate,
+    RentalOrderResponse,
+    StatusNotificationItem,
+    ToggleOrderActResponse,
+)
 from app.services.serializers import serialize_order
 
 router = APIRouter(prefix="/rentals", tags=["Rental Orders"])
@@ -104,9 +109,9 @@ async def create_order(
 @router.patch("/orders/{order_id}/toggle-act")
 async def toggle_order_act_signed(
     order_id: str,
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(require_permission(page="rentals", min_level="edit")),
     db: AsyncSession = Depends(get_db),
-) -> dict:
+) -> ToggleOrderActResponse:
     order = (await db.execute(select(RentalOrder).where(RentalOrder.id == order_id))).scalar_one_or_none()
     if not order:
         raise HTTPException(status_code=404, detail="Заказ-наряд не найден")
@@ -169,9 +174,9 @@ async def toggle_order_act_signed(
         )
 
     await db.commit()
-    return {
-        "id": order.id,
-        "actSigned": order.act_signed,
-        "signedAt": now.isoformat() if order.act_signed else None,
-        "notification": notif_item.model_dump(by_alias=True) if notif_item else None,
-    }
+    return ToggleOrderActResponse(
+        id=order.id,
+        act_signed=order.act_signed,
+        signed_at=now.isoformat() if order.act_signed else None,
+        notification=notif_item,
+    )
